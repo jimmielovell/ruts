@@ -378,7 +378,7 @@ To use `MessagePack` instead of the default `bincode`, add this to your `Cargo.t
 
 ```toml
 [dependencies]
-ruts = { version = "0.13", default-features = false, features = ["axum", "messagepack"] }
+ruts = { version = "0.14", default-features = false, features = ["axum", "messagepack"] }
 ```
 
 Cargo features are additive, so enabling `messagepack` without turning the
@@ -415,7 +415,7 @@ feature in your `Cargo.toml`:
 
 ```toml
 [dependencies]
-ruts = { version = "0.13", features = ["signed"] }
+ruts = { version = "0.14", features = ["signed"] }
 ```
 
 Then you can provide a `ruts::Key` (A re-export of `tower_cookies::Key`)
