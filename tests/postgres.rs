@@ -48,7 +48,6 @@ async fn test_remove_reports_false_for_an_unswept_lapsed_row() {
             "brief",
             &common::create_test_data(),
             Ttl::new(60).unwrap(),
-            None,
         )
         .await
         .unwrap();
