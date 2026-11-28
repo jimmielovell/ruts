@@ -1,8 +1,11 @@
+use crate::Id;
 use cookie::SameSite;
+use cookie::time::Duration;
 #[cfg(feature = "signed")]
 use std::sync::Arc;
 #[cfg(feature = "signed")]
 use tower_cookies::Key;
+use tower_cookies::{Cookie, Cookies};
 
 /// Configuration options for session cookies.
 ///
@@ -108,5 +111,56 @@ impl CookieOptions {
     pub fn signing_key(mut self, key: Key) -> Self {
         self.signing_key = Some(Arc::new(key));
         self
+    }
+
+    #[cfg(feature = "axum")]
+    pub(crate) fn get_cookie<'a>(&self, cookies: &'a Cookies) -> Option<Cookie<'a>> {
+        #[cfg(feature = "signed")]
+        if let Some(signing_key) = &self.signing_key {
+            return cookies.signed(signing_key).get(self.name);
+        }
+
+        cookies.get(self.name)
+    }
+
+    pub(crate) fn apply_cookie(&self, id: &Id, max_age: Option<u64>, cookies: &Cookies) {
+        let mut builder = Cookie::build((self.name, id.to_string()))
+            .secure(self.secure)
+            .http_only(self.http_only)
+            .same_site(self.same_site);
+
+        if let Some(seconds) = max_age {
+            let seconds = seconds.min(i64::MAX as u64) as i64;
+            builder = builder.max_age(Duration::seconds(seconds));
+        }
+
+        if let Some(domain) = self.domain {
+            builder = builder.domain(domain);
+        }
+
+        if let Some(path) = self.path {
+            builder = builder.path(path);
+        }
+
+        let cookie = builder.build();
+
+        #[cfg(feature = "signed")]
+        if let Some(key) = &self.signing_key {
+            cookies.signed(key).add(cookie);
+            return;
+        }
+
+        cookies.add(cookie);
+    }
+
+    pub(crate) fn remove_cookie(&self, cookies: &Cookies) {
+        let mut removal = Cookie::build(self.name);
+        if let Some(path) = self.path {
+            removal = removal.path(path);
+        }
+        if let Some(domain) = self.domain {
+            removal = removal.domain(domain);
+        }
+        cookies.remove(removal.build());
     }
 }
