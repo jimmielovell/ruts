@@ -5,6 +5,109 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `LayeredTtl` and tier-placement helpers on `Ttl` (behind `layered-store`):
+  `Ttl::with_hot_ttl`, `Ttl::cold_only`, and `Ttl::hot_only`. `hot_only` stores
+  a field exclusively in the hot cache without touching the cold store on
+  writes, while remaining visible to `get`, `get_all`, `expire_field`, `remove`,
+  `rename_session_id`, and `delete`.
+- `Id::new()` constructor and `Debug` implementations for `Id`, `Session`,
+  `MokaStore`, `MokaStoreBuilder`, `PostgresStore`, `PostgresStoreBuilder`, and
+  `ScyllaStore`.
+
+### Breaking
+
+- `Session::set`, `SessionStore::set`, and `SessionStore::set_and_rename` drop
+  the trailing `hot_cache_ttl` / `Option<PhantomData<()>>` parameter and take a
+  single TTL argument via the new `SessionStore::WriteTtl` associated type
+  (`Ttl` for single-tier stores, `LayeredTtl` for `LayeredStore`).
+  - Plain `Ttl` continues to work on every store (`LayeredStore` writes to both
+    tiers with that TTL).
+  - Layered modifiers (`ttl.with_hot_ttl(hot)`, `ttl.cold_only()`,
+    `ttl.hot_only()`) are accepted only by `LayeredStore` and rejected at
+    compile time on single-tier stores.
+- `session::Error::UnInitialized` is renamed to `session::Error::Uninitialized`.
+- `PostgresStoreBuilder::build` now returns `Result<PostgresStore, store::Error>`
+  (matching `table_name`, `schema_name`, `ScyllaStoreBuilder::build`, and
+  `RedisStore::new`) instead of `sqlx::Error`.
+- Removed the stray `pub use std::time::Duration` re-export from
+  `ruts::store::postgres`.
+- `LayeredHotStore` and `LayeredColdStore` now operate on pre-serialized
+  `&[u8]` slices via `set_raw` / `set_and_rename_raw` and `set_raw_with_meta` /
+  `set_and_rename_raw_with_meta`.
+
+### Changed
+
+- `SessionLayer::new(store)` now defaults to `CookieOptions::default()` instead
+  of rejecting every request with `500 Missing cookie options` when
+  `with_cookie_options` is not called.
+- Trimmed dependencies in `Cargo.toml`: `tokio` is now optional with minimal
+  per-feature flags (`macros`, `rt`, `time`) instead of `full`, `futures` is
+  replaced by `futures-util`, and unused `parking_lot/serde` is dropped.
+- `ScyllaStoreBuilder::build` validates datacenter names in
+  `NetworkTopologyStrategy` before interpolating them into CQL.
+- Standardized `tracing` span names (`session.get`, `session.set`, etc.) and
+  dropped redundant trait bounds from public struct definitions.
+
+### Performance
+
+- `PostgresStore` pre-formats all SQL queries once at build time into
+  `Arc<Queries>`, runs plain `set` upserts/deletes without an explicit
+  `BEGIN`/`COMMIT` transaction (1 round trip instead of 3), and drops the
+  redundant `idx_sessions_session_id` index (covered by the primary key).
+- `MokaStore` switches from `tokio::sync::RwLock` to `parking_lot::RwLock`,
+  keys its cache on stack `[u8; 22]` instead of heap `String`, and uses atomic
+  `Cache::remove` on `delete` and `set_and_rename`.
+- `ScyllaStore` wraps prepared statements in `Arc`, prepares all statements
+  concurrently at startup, and uses `execute_unpaged` for single-row lookups.
+- `RedisStore` avoids cloning keys/args on the `evalsha` hot path, stack-allocates
+  cluster-tagged `fred::types::Key` values, and skips serialization and Lua
+  evaluation for `Ttl::ZERO` writes.
+- `LayeredStore` serializes each written value once instead of twice, and
+  `ColdOnly`/`HotOnly` writes skip the non-target tier completely.
+- `Id` gates `issued_max_age` behind `scylla-store`, shrinking `Id` for all
+  other backends.
+
+### Fixed
+
+- `ScyllaStore` rewrote a session's mapping row on every write with
+  `CookieOptions::max_age`, including in a request that did not send the cookie.
+  So a write that did not call `set_expiration` (an idempotency record, a
+  one-time code) cut a session lengthened by an earlier `set_expiration` back to
+  the configured lifetime. Once that lapsed, the session stopped resolving with
+  its fields still live: logged out while the client still held its cookie. The
+  row now follows the cookie's lifetime only when the response sends the cookie
+  (a new id, a rename, or `set_expiration`). Any other write, `expire_field`
+  included, only extends it, and only as far as the field it wrote.
+- `ScyllaStore` failed every read of a session once a field shortened by
+  `expire_field` lapsed. The conditional update re-TTLs the field's cells but not
+  its row, which then read back with a null value. Such a field now reads as
+  lapsed.
+- `LayeredStore` now clamps `hot_cache_ttl` by `field_ttl` (including
+  `Ttl::ZERO`), succeeds on `rename_session_id` when a session lives in only
+  one tier, merges hot-only fields in `get_all`, and preserves hot-cache TTL
+  caps and hot-only fields on `expire_field`.
+- Re-extracting `Session<T>` multiple times in the same Axum request (e.g.
+  middleware + handler) no longer overwrites a created or regenerated session
+  id with the original request cookie.
+- `Session::set_expiration` now reissues the cookie even on requests that do
+  not perform another session mutation; `Session::delete` clears the in-memory
+  id so a subsequent `set` starts a fresh session; `prepare_regenerate` keeps
+  the staged id if `set_and_rename` fails.
+- `PostgresStore` clones now share cleanup-task ownership via `Arc`, preventing
+  the background sweeper from being aborted when the original store handle is
+  dropped while clones are still in use.
+- `PostgresStore::rename_session_id` and `delete` now ignore unswept expired
+  rows, matching `remove` and all other backends.
+- `set_and_rename` now consistently returns an error on target-session
+  collision across `MokaStore`, `RedisStore`, `PostgresStore`, and
+  `ScyllaStore`.
+- `bincode` encode and decode failures now map to `store::Error::Encode` and
+  `store::Error::Decode` instead of `store::Error::Backend`.
+
 ## [0.13.0] - 2026-11-01
 
 ### Changed
