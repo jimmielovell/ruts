@@ -1,8 +1,10 @@
 mod lua;
 
 use crate::Id;
+#[cfg(feature = "layered-store")]
+use crate::store::redis::lua::SET_MULTIPLE_SCRIPT;
 use crate::store::redis::lua::{
-    EXPIRE_FIELD_SCRIPT, RENAME_SCRIPT, SET_AND_RENAME_SCRIPT, SET_MULTIPLE_SCRIPT, SET_SCRIPT,
+    EXPIRE_FIELD_SCRIPT, RENAME_SCRIPT, SET_AND_RENAME_SCRIPT, SET_SCRIPT,
 };
 use crate::store::{Error, SessionMap, SessionStore, Ttl, deserialize_value, serialize_value};
 use fred::clients::Pool;
@@ -11,7 +13,7 @@ use fred::types::scripts::Script;
 use fred::types::{FromValue, MultipleKeys, MultipleValues};
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::HashMap;
-use std::{fmt::Debug, sync::Arc};
+use std::sync::Arc;
 
 #[cfg(feature = "layered-store")]
 use fred::types::Value;
@@ -37,9 +39,17 @@ use fred::types::Value;
 ///
 /// Scripts are loaded into every primary when the store is built, and again
 /// on any node that answers `NOSCRIPT`.
-#[derive(Clone, Debug)]
-pub struct RedisStore<C: HashesInterface + KeysInterface + LuaInterface + Send + Sync = Pool> {
+#[derive(Debug)]
+pub struct RedisStore<C = Pool> {
     client: Arc<C>,
+}
+
+impl<C> Clone for RedisStore<C> {
+    fn clone(&self) -> Self {
+        Self {
+            client: Arc::clone(&self.client),
+        }
+    }
 }
 
 impl<C> RedisStore<C>
@@ -52,7 +62,55 @@ where
     }
 
     pub async fn reload_scripts(&self) -> Result<(), Error> {
-        load_scripts(&*self.client).await.map_err(Into::into)
+        load_scripts(&*self.client).await
+    }
+
+    async fn write_raw(
+        &self,
+        session_id: &Id,
+        field: &str,
+        value: &[u8],
+        field_ttl: Ttl,
+    ) -> Result<(), Error> {
+        if field_ttl.is_zero() {
+            let _: bool = self.client.hdel(session_id, field).await?;
+            return Ok(());
+        }
+
+        let _: () = evalsha(
+            &*self.client,
+            &SET_SCRIPT,
+            || session_id,
+            || (field, value, i64::from(field_ttl)),
+        )
+        .await?;
+
+        Ok(())
+    }
+
+    async fn write_and_rename_raw(
+        &self,
+        old_session_id: &Id,
+        new_session_id: &Id,
+        field: &str,
+        value: &[u8],
+        field_ttl: Ttl,
+    ) -> Result<(), Error> {
+        let applied: i64 = evalsha(
+            &*self.client,
+            &SET_AND_RENAME_SCRIPT,
+            || vec![old_session_id, new_session_id],
+            || (field, value, i64::from(field_ttl)),
+        )
+        .await?;
+
+        if applied == 0 {
+            return Err(Error::Backend(format!(
+                "rename failed: target session {new_session_id} already exists"
+            )));
+        }
+
+        Ok(())
     }
 }
 
@@ -60,13 +118,16 @@ async fn load_scripts<C>(client: &C) -> Result<(), Error>
 where
     C: HashesInterface + KeysInterface + LuaInterface + Send + Sync,
 {
-    for script in [
-        &*SET_SCRIPT,
-        &*SET_AND_RENAME_SCRIPT,
-        &*RENAME_SCRIPT,
-        &*EXPIRE_FIELD_SCRIPT,
-        &*SET_MULTIPLE_SCRIPT,
-    ] {
+    let scripts: &[&Script] = &[
+        &SET_SCRIPT,
+        &SET_AND_RENAME_SCRIPT,
+        &RENAME_SCRIPT,
+        &EXPIRE_FIELD_SCRIPT,
+        #[cfg(feature = "layered-store")]
+        &SET_MULTIPLE_SCRIPT,
+    ];
+
+    for script in scripts {
         if let Some(lua) = script.lua() {
             let _: () = client.script_load_cluster(lua.clone()).await?;
         }
@@ -74,11 +135,11 @@ where
     Ok(())
 }
 
-async fn evalsha<C, R, K, V>(
+async fn evalsha<C, R, K, V, FK, FV>(
     client: &C,
     script: &Script,
-    keys: K,
-    args: V,
+    make_keys: FK,
+    make_args: FV,
 ) -> Result<R, fred::error::Error>
 where
     C: LuaInterface + Send + Sync,
@@ -86,16 +147,15 @@ where
     K: Into<MultipleKeys> + Send,
     V: TryInto<MultipleValues> + Send,
     V::Error: Into<fred::error::Error> + Send,
+    FK: Fn() -> K + Send,
+    FV: Fn() -> V + Send,
 {
-    let keys = keys.into();
-    let args = args.try_into().map_err(Into::into)?;
-
-    match script.evalsha(client, keys.clone(), args.clone()).await {
+    match script.evalsha(client, make_keys(), make_args()).await {
         Err(err) if err.details().starts_with("NOSCRIPT") => {
             if let Some(lua) = script.lua() {
                 let _: () = client.script_load_cluster(lua.clone()).await?;
             }
-            script.evalsha(client, keys, args).await
+            script.evalsha(client, make_keys(), make_args()).await
         }
         result => result,
     }
@@ -105,6 +165,8 @@ impl<C> SessionStore for RedisStore<C>
 where
     C: HashesInterface + KeysInterface + LuaInterface + Send + Sync + 'static,
 {
+    type WriteTtl = Ttl;
+
     async fn get<T>(&self, session_id: &Id, field: &str) -> Result<Option<T>, Error>
     where
         T: Send + Sync + DeserializeOwned,
@@ -114,13 +176,10 @@ where
             .hget::<Option<Vec<u8>>, _, _>(session_id, field.as_bytes())
             .await?;
 
-        let deserialized = if let Some(value) = value {
-            Some(deserialize_value::<T>(&value)?)
-        } else {
-            None
-        };
-
-        Ok(deserialized)
+        match value {
+            Some(bytes) => Ok(Some(deserialize_value::<T>(&bytes)?)),
+            None => Ok(None),
+        }
     }
 
     async fn get_all(&self, session_id: &Id) -> Result<Option<SessionMap>, Error> {
@@ -142,22 +201,20 @@ where
         session_id: &Id,
         field: &str,
         value: &T,
-        field_ttl: Ttl,
-        #[cfg(feature = "layered-store")] _: Option<Ttl>,
-        #[cfg(not(feature = "layered-store"))] _: Option<std::marker::PhantomData<()>>,
+        field_ttl: impl Into<Ttl> + Send,
     ) -> Result<(), Error>
     where
         T: Send + Sync + Serialize,
     {
-        insert_update(
-            &*self.client,
-            vec![session_id],
-            field,
-            value,
-            field_ttl,
-            &SET_SCRIPT,
-        )
-        .await
+        let field_ttl = field_ttl.into();
+        if field_ttl.is_zero() {
+            let _: bool = self.client.hdel(session_id, field).await?;
+            return Ok(());
+        }
+
+        let serialized_value = serialize_value(value)?;
+        self.write_raw(session_id, field, &serialized_value, field_ttl)
+            .await
     }
 
     async fn set_and_rename<T>(
@@ -166,20 +223,23 @@ where
         new_session_id: &Id,
         field: &str,
         value: &T,
-        field_ttl: Ttl,
-        #[cfg(feature = "layered-store")] _: Option<Ttl>,
-        #[cfg(not(feature = "layered-store"))] _: Option<std::marker::PhantomData<()>>,
+        field_ttl: impl Into<Ttl> + Send,
     ) -> Result<(), Error>
     where
         T: Send + Sync + Serialize,
     {
-        insert_update(
-            &*self.client,
-            vec![old_session_id, new_session_id],
+        let field_ttl = field_ttl.into();
+        let serialized_value = if field_ttl.is_zero() {
+            Vec::new()
+        } else {
+            serialize_value(value)?
+        };
+        self.write_and_rename_raw(
+            old_session_id,
+            new_session_id,
             field,
-            value,
+            &serialized_value,
             field_ttl,
-            &SET_AND_RENAME_SCRIPT,
         )
         .await
     }
@@ -192,8 +252,8 @@ where
         let result: i64 = evalsha(
             &*self.client,
             &RENAME_SCRIPT,
-            vec![old_session_id, new_session_id],
-            (),
+            || vec![old_session_id, new_session_id],
+            || (),
         )
         .await?;
 
@@ -214,8 +274,8 @@ where
         let result: i64 = evalsha(
             &*self.client,
             &EXPIRE_FIELD_SCRIPT,
-            vec![session_id],
-            (field, i64::from(ttl)),
+            || session_id,
+            || (field, i64::from(ttl)),
         )
         .await?;
 
@@ -223,36 +283,33 @@ where
     }
 }
 
-async fn insert_update<C, T>(
-    client: &C,
-    session_ids: Vec<&Id>,
-    field: &str,
-    value: &T,
-    field_ttl: Ttl,
-    script: &'static std::sync::LazyLock<Script>,
-) -> Result<(), Error>
-where
-    C: LuaInterface + Send + Sync,
-    T: Send + Sync + Serialize,
-{
-    let serialized_value = serialize_value(value)?;
-
-    let _: () = evalsha(
-        client,
-        script,
-        session_ids,
-        (field, serialized_value.as_slice(), i64::from(field_ttl)),
-    )
-    .await?;
-
-    Ok(())
-}
-
 #[cfg(feature = "layered-store")]
 impl<C> crate::store::LayeredHotStore for RedisStore<C>
 where
     C: HashesInterface + KeysInterface + LuaInterface + Send + Sync + 'static,
 {
+    async fn set_raw(
+        &self,
+        session_id: &Id,
+        field: &str,
+        value: &[u8],
+        field_ttl: Ttl,
+    ) -> Result<(), Error> {
+        self.write_raw(session_id, field, value, field_ttl).await
+    }
+
+    async fn set_and_rename_raw(
+        &self,
+        old_session_id: &Id,
+        new_session_id: &Id,
+        field: &str,
+        value: &[u8],
+        field_ttl: Ttl,
+    ) -> Result<(), Error> {
+        self.write_and_rename_raw(old_session_id, new_session_id, field, value, field_ttl)
+            .await
+    }
+
     async fn set_multiple(
         &self,
         session_id: &Id,
@@ -262,15 +319,23 @@ where
             return Ok(());
         }
 
-        let mut args: Vec<Value> = Vec::with_capacity(pairs.len() * 3);
+        let build_args = || {
+            let mut args: Vec<Value> = Vec::with_capacity(pairs.len() * 3);
+            for (field, value, ttl) in pairs {
+                args.push((*field).into());
+                args.push((*value).into());
+                args.push(Value::Integer((*ttl).into()));
+            }
+            args
+        };
 
-        for (field, value, ttl) in pairs {
-            args.push((*field).into());
-            args.push((*value).into());
-            args.push(Value::Integer((*ttl).into()));
-        }
-
-        let _: () = evalsha(&*self.client, &SET_MULTIPLE_SCRIPT, vec![session_id], args).await?;
+        let _: () = evalsha(
+            &*self.client,
+            &SET_MULTIPLE_SCRIPT,
+            || session_id,
+            build_args,
+        )
+        .await?;
 
         Ok(())
     }

@@ -15,7 +15,7 @@ async fn setup_store() -> Arc<RedisStore<Client>> {
         }
         Err(_) => Client::default(),
     };
-    let _ = client.connect();
+    drop(client.connect());
     client.wait_for_connect().await.unwrap();
 
     let _: Result<(), fred::error::Error> = client.flushall(false).await;

@@ -52,7 +52,7 @@ fn routes() -> Router<()> {
                 };
 
                 session
-                    .set("app", &app_session, Ttl::new(60).unwrap(), None)
+                    .set("app", &app_session, Ttl::new(60).unwrap())
                     .await
                     .expect("Should insert session data");
             }),

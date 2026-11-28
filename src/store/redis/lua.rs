@@ -22,6 +22,7 @@ pub(crate) static SET_SCRIPT: LazyLock<Script> = LazyLock::new(|| {
     )
 });
 
+#[cfg(feature = "layered-store")]
 pub(crate) static SET_MULTIPLE_SCRIPT: LazyLock<Script> = LazyLock::new(|| {
     Script::from_lua(
         r#"

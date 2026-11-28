@@ -5,18 +5,18 @@ pub use cookie_options::CookieOptions;
 
 mod id;
 pub use id::Id;
-// Only the Scylla store indirects a presented id to a stored one.
+#[cfg(feature = "moka-store")]
+pub(crate) use id::LEN as ID_LEN;
+// Only the Scylla store maps a presented id to a stored one.
 #[cfg(feature = "scylla-store")]
 pub(crate) use id::MappingId;
 
 use crate::store;
 use crate::store::{SessionMap, SessionStore, Ttl};
-use parking_lot::RwLock;
+use parking_lot::Mutex;
 use serde::{Serialize, de::DeserializeOwned};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::{result, sync::Arc};
-
+use std::fmt::{self, Debug};
+use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 use tower_cookies::Cookies;
 
@@ -25,15 +25,33 @@ pub enum Error {
     #[error(transparent)]
     Store(#[from] store::Error),
     #[error("Session has not been initialized")]
-    UnInitialized,
+    Uninitialized,
 }
 
-type Result<T> = result::Result<T, Error>;
+type Result<T> = std::result::Result<T, Error>;
 
-/// A parsed on-demand session store.
-#[derive(Clone)]
-pub struct Session<S: SessionStore> {
+/// A parsed on-demand session handle.
+pub struct Session<S> {
     inner: Arc<Inner<S>>,
+}
+
+impl<S> Clone for Session<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<S> Debug for Session<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = self.inner.state.lock();
+        f.debug_struct("Session")
+            .field("id", &state.id)
+            .field("lifecycle", &state.lifecycle)
+            .field("cookie_max_age", &state.cookie_max_age)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S> Session<S>
@@ -53,7 +71,7 @@ where
     /// ```rust,no_run
     /// # #[cfg(feature = "moka-store")]
     /// # mod docs {
-    /// use ruts::{Session};
+    /// use ruts::Session;
     /// use serde::Deserialize;
     /// use ruts::store::moka::MokaStore;
     ///
@@ -69,16 +87,13 @@ where
     /// # }
     /// # fn main() {}
     /// ```
-    #[tracing::instrument(name = "session-store: getting value for field", skip(self, field))]
+    #[tracing::instrument(name = "session.get", skip(self), err(level = tracing::Level::DEBUG))]
     pub async fn get<T>(&self, field: &str) -> Result<Option<T>>
     where
         T: Send + Sync + DeserializeOwned,
     {
         match self.id() {
-            Some(id) => self.inner.store.get(&id, field).await.map_err(|err| {
-                tracing::error!(err = %err, "failed to get value for field from session store");
-                err.into()
-            }),
+            Some(id) => Ok(self.inner.store.get(&id, field).await?),
             None => {
                 tracing::debug!("session not initialized");
                 Ok(None)
@@ -90,18 +105,12 @@ where
     ///
     /// This method performs one bulk query to the store and returns a wrapper
     /// that allows for lazy, on-demand deserialization of each field.
-    #[tracing::instrument(
-        name = "session-store: getting values for all fields for session id",
-        skip(self)
-    )]
+    #[tracing::instrument(name = "session.get_all", skip(self), err(level = tracing::Level::DEBUG))]
     pub async fn get_all(&self) -> Result<Option<SessionMap>> {
         match self.id() {
-            Some(id) => self.inner.store.get_all(&id).await.map_err(|err| {
-                tracing::error!(err = %err, "failed to get all values from session store");
-                err.into()
-            }),
+            Some(id) => Ok(self.inner.store.get_all(&id).await?),
             None => {
-                tracing::debug!("session has not been initialized");
+                tracing::debug!("session not initialized");
                 Ok(None)
             }
         }
@@ -123,7 +132,7 @@ where
     /// ```rust,no_run
     /// # #[cfg(feature = "moka-store")]
     /// # mod docs {
-    /// use ruts::{Session};
+    /// use ruts::Session;
     /// use serde::Serialize;
     /// use ruts::store::moka::MokaStore;
     /// use ruts::store::Ttl;
@@ -135,61 +144,46 @@ where
     /// }
     ///
     /// async fn some_handler_could_be_axum(session: Session<MokaStore>) {
-    ///     let user = User {id: 21342365, name: String::from("Jane Doe")};
+    ///     let user = User { id: 21342365, name: String::from("Jane Doe") };
     ///
-    ///     session.set("app", &user, Ttl::new(3600).unwrap(), None).await.unwrap();
+    ///     session.set("app", &user, Ttl::new(3600).unwrap()).await.unwrap();
     /// }
     /// # }
     /// # fn main() {}
     /// ```
     #[tracing::instrument(
-        name = "session-store: updating field",
-        skip(self, field, value, field_ttl, hot_cache_ttl)
+        name = "session.set",
+        skip(self, value, field_ttl),
+        err(level = tracing::Level::DEBUG)
     )]
     pub async fn set<T>(
         &self,
         field: &str,
         value: &T,
-        field_ttl: Ttl,
-        #[cfg(feature = "layered-store")] hot_cache_ttl: Option<Ttl>,
-        #[cfg(not(feature = "layered-store"))] hot_cache_ttl: Option<std::marker::PhantomData<()>>,
+        field_ttl: impl Into<S::WriteTtl>,
     ) -> Result<()>
     where
         T: Send + Sync + Serialize,
     {
-        let current_id = self.inner.get_or_set_id();
-        let pending_id = self.inner.take_pending_id();
+        let field_ttl = field_ttl.into();
+        let (current_id, pending_id) = self.inner.prepare_write();
 
         match pending_id {
             Some(new_id) => {
                 self.inner
                     .store
-                    .set_and_rename(&current_id, &new_id, field, value, field_ttl, hot_cache_ttl)
-                    .await
-                    .map_err(|err| {
-                        tracing::error!(
-                            err = %err,
-                            "failed to update field-value with rename in session store"
-                        );
-                        err
-                    })?;
-
-                *self.inner.id.write() = Some(new_id);
-                self.inner.set_reissue_cookie();
+                    .set_and_rename(&current_id, &new_id, field, value, field_ttl)
+                    .await?;
+                self.inner.commit_rename(new_id);
             }
             None => {
                 self.inner
                     .store
-                    .set(&current_id, field, value, field_ttl, hot_cache_ttl)
-                    .await
-                    .map_err(|err| {
-                        tracing::error!(err = %err, "failed to update field in session store");
-                        err
-                    })?;
+                    .set(&current_id, field, value, field_ttl)
+                    .await?;
+                self.inner.mark_changed();
             }
-        };
-
-        self.inner.set_changed();
+        }
 
         Ok(())
     }
@@ -208,7 +202,7 @@ where
     /// ```rust,no_run
     /// # #[cfg(feature = "moka-store")]
     /// # mod docs {
-    /// use ruts::{Session};
+    /// use ruts::Session;
     /// use ruts::store::moka::MokaStore;
     ///
     /// async fn some_handler_could_be_axum(session: Session<MokaStore>) {
@@ -217,19 +211,13 @@ where
     /// # }
     /// # fn main() {}
     /// ```
-    #[tracing::instrument(name = "session-store: removing field", skip(self, field))]
+    #[tracing::instrument(name = "session.remove", skip(self), err(level = tracing::Level::DEBUG))]
     pub async fn remove(&self, field: &str) -> Result<bool> {
-        let id = self.id().ok_or_else(|| {
-            tracing::error!("session not initialized");
-            Error::UnInitialized
-        })?;
-
-        let removed = self.inner.store.remove(&id, field).await.map_err(|err| {
-            tracing::error!(err = %err, "failed to remove field from session store");
-            err
-        })?;
-
-        self.inner.set_changed();
+        let id = self.id().ok_or(Error::Uninitialized)?;
+        let removed = self.inner.store.remove(&id, field).await?;
+        if removed {
+            self.inner.mark_changed();
+        }
 
         Ok(removed)
     }
@@ -244,7 +232,7 @@ where
     /// ```rust,no_run
     /// # #[cfg(feature = "moka-store")]
     /// # mod docs {
-    /// use ruts::{Session};
+    /// use ruts::Session;
     /// use ruts::store::moka::MokaStore;
     ///
     /// async fn some_handler_could_be_axum(session: Session<MokaStore>) {
@@ -253,21 +241,14 @@ where
     /// # }
     /// # fn main() {}
     /// ```
-    #[tracing::instrument(name = "session-store: deleting session", skip(self))]
+    #[tracing::instrument(name = "session.delete", skip(self), err(level = tracing::Level::DEBUG))]
     pub async fn delete(&self) -> Result<bool> {
-        let id = self.id().ok_or_else(|| {
-            tracing::error!("session not initialized");
-            Error::UnInitialized
-        })?;
-
-        let deleted = self.inner.store.delete(&id).await.map_err(|err| {
-            tracing::error!(err = %err, "failed to delete session from store");
-            err
-        })?;
-
+        let id = self.id().ok_or(Error::Uninitialized)?;
+        let deleted = self.inner.store.delete(&id).await?;
         if deleted {
-            self.inner.set_deleted();
+            self.inner.mark_deleted();
         }
+
         Ok(deleted)
     }
 
@@ -277,16 +258,16 @@ where
     /// missing or expired. A `ttl` of [`Ttl::ZERO`] removes the field instead
     /// of extending it, and still reports whether it was there to remove.
     ///
-    /// This re-TTLs the named field only; it does not touch other fields and
-    /// does not change the cookie's `Max-Age`. On success the cookie is
-    /// reissued at the configured lifetime.
+    /// This re-TTLs the named field only; it does not touch other fields or
+    /// reissue the cookie. Call [`Session::set_expiration`] to reissue the
+    /// cookie with a new `Max-Age`.
     ///
     /// ## Example
     ///
     /// ```rust,no_run
     /// # #[cfg(feature = "moka-store")]
     /// # mod docs {
-    /// use ruts::{Session};
+    /// use ruts::Session;
     /// use ruts::store::Ttl;
     /// use ruts::store::moka::MokaStore;
     ///
@@ -296,39 +277,34 @@ where
     /// # }
     /// # fn main() {}
     /// ```
-    #[tracing::instrument(name = "updating field expiry", skip(self, ttl))]
+    #[tracing::instrument(
+        name = "session.expire_field",
+        skip(self, ttl),
+        err(level = tracing::Level::DEBUG)
+    )]
     pub async fn expire_field(&self, field: &str, ttl: Ttl) -> Result<bool> {
-        let id = self.id().ok_or_else(|| {
-            tracing::error!("session not initialized");
-            Error::UnInitialized
-        })?;
-
-        let expired = self
-            .inner
-            .store
-            .expire_field(&id, field, ttl)
-            .await
-            .map_err(|err| {
-                tracing::error!(err = %err, "failed to update field expiry");
-                err
-            })?;
-
+        let id = self.id().ok_or(Error::Uninitialized)?;
+        let expired = self.inner.store.expire_field(&id, field, ttl).await?;
         if expired {
-            self.inner.set_changed();
+            self.inner.mark_changed();
         }
 
         Ok(expired)
     }
 
-    /// Overrides the cookie's `Max-Age` for this request cycle.
+    /// Overrides the cookie's `Max-Age` for this request cycle and schedules
+    /// the cookie to be reissued on the response.
     ///
     /// The response cookie built by the middleware will use this value instead
-    /// of [`CookieOptions::max_age`], and is sent once the session changes even
-    /// if its id did not. This is the only way a field operation's caller
-    /// influences cookie lifetime — it is never derived implicitly.
+    /// of [`CookieOptions::max_age`]. This is the only way a caller influences
+    /// cookie lifetime — it is never derived implicitly from field TTLs.
     pub fn set_expiration(&self, seconds: u64) {
-        *self.inner.cookie_max_age.write() = Some(seconds);
-        self.inner.set_reissue_cookie();
+        let mut state = self.inner.state.lock();
+        state.cookie_max_age = Some(seconds);
+        state.reissue_cookie = true;
+        if state.lifecycle != SessionLifecycle::Deleted {
+            state.lifecycle = SessionLifecycle::Changed;
+        }
     }
 
     /// Regenerates the session with a new ID.
@@ -340,7 +316,7 @@ where
     /// ```rust
     /// # #[cfg(feature = "moka-store")]
     /// # mod docs {
-    /// use ruts::{Session};
+    /// use ruts::Session;
     /// use ruts::store::moka::MokaStore;
     ///
     /// async fn some_handler_could_be_axum(session: Session<MokaStore>) {
@@ -351,37 +327,31 @@ where
     /// ```
     ///
     /// **Note**: This does not renew any field's expiry.
-    #[tracing::instrument(name = "regenerating session id", skip(self))]
+    #[tracing::instrument(
+        name = "session.regenerate",
+        skip(self),
+        err(level = tracing::Level::DEBUG)
+    )]
     pub async fn regenerate(&self) -> Result<Option<Id>> {
-        let old_id = self.id().ok_or_else(|| {
-            tracing::error!("session not initialized");
-            Error::UnInitialized
-        })?;
+        let (old_id, new_id) = {
+            let state = self.inner.state.lock();
+            let old_id = state.stamped_id().ok_or(Error::Uninitialized)?;
+            // A renamed id always reaches the client, so it carries the lifetime.
+            let new_id = old_id.successor().with_issued_max_age(state.cookie_max_age);
+            (old_id, new_id)
+        };
 
-        let new_id = old_id
-            .successor()
-            .with_max_age(self.inner.get_cookie_max_age());
-        let renamed = self
-            .inner
-            .store
-            .rename_session_id(&old_id, &new_id)
-            .await
-            .map_err(|err| {
-                tracing::error!(err = %err, "failed to regenerate session id: {err:?}");
-                err
-            })?;
+        let renamed = self.inner.store.rename_session_id(&old_id, &new_id).await?;
 
         if renamed {
-            *self.inner.id.write() = Some(new_id.clone());
-            self.inner.set_reissue_cookie();
-            self.inner.set_changed();
+            self.inner.commit_rename(new_id.clone());
             return Ok(Some(new_id));
         }
 
         Ok(None)
     }
 
-    /// Prepares a new session ID to be used in the next store operation.
+    /// Prepares a new session ID to be used in the next store write.
     /// The new ID will be used to rename the current session (if it exists) when
     /// the next set operation is performed.
     ///
@@ -397,154 +367,180 @@ where
     /// async fn some_handler_could_be_axum(session: Session<MokaStore>) {
     ///     let new_id = session.prepare_regenerate();
     ///     // The next set operation will use this new ID
-    ///     session.set("field", &"value", Ttl::new(3600).unwrap(), None).await.unwrap();
+    ///     session.set("field", &"value", Ttl::new(3600).unwrap()).await.unwrap();
     /// }
     /// # }
     /// # fn main() {}
     /// ```
     pub fn prepare_regenerate(&self) -> Id {
-        let Some(current_id) = self.id() else {
-            return self.inner.get_or_set_id();
-        };
-
-        let new_id = current_id.successor();
-        self.inner.set_pending_id(Some(new_id.clone()));
-        new_id
+        let mut state = self.inner.state.lock();
+        if let Some(current_id) = state.id.as_ref() {
+            let new_id = current_id.successor();
+            state.pending_id = Some(new_id.clone());
+            new_id
+        } else {
+            let id = state.get_or_create_id();
+            id.with_issued_max_age(state.issued_max_age())
+        }
     }
 
     /// Returns the session ID, if it exists.
     pub fn id(&self) -> Option<Id> {
-        self.inner.get_id()
+        self.inner.state.lock().stamped_id()
     }
 
-    /// Returns the cookie max_age, if it exists.
+    /// Returns the cookie `Max-Age`, if configured.
     pub fn cookie_max_age(&self) -> Option<u64> {
-        self.inner.get_cookie_max_age()
+        self.inner.state.lock().cookie_max_age
     }
 }
 
-const SESSION_STATE_CHANGED: u8 = 1;
-const SESSION_STATE_DELETED: u8 = 2;
-
-#[cfg(feature = "signed")]
-use tower_cookies::Key;
-
-pub(crate) struct Inner<T: SessionStore> {
-    pub(crate) state: AtomicU8,
-    pub(crate) reissue_cookie: AtomicBool,
-    pub(crate) id: RwLock<Option<Id>>,
-    pub(crate) pending_id: RwLock<Option<Id>>,
-    /// Cookie `Max-Age`: `Some(seconds)` persistent, `None` session cookie.
-    pub(crate) cookie_max_age: RwLock<Option<u64>>,
-    #[cfg(feature = "axum")]
-    pub(crate) cookie_name: Option<&'static str>,
-    pub(crate) cookies: OnceLock<Cookies>,
-    pub(crate) store: Arc<T>,
-    #[cfg(all(feature = "signed", feature = "axum"))]
-    pub(crate) signing_key: Option<Arc<Key>>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionLifecycle {
+    Clean,
+    Changed,
+    Deleted,
 }
 
-impl<T: SessionStore> Inner<T> {
-    pub(crate) fn new(
-        store: Arc<T>,
-        cookie_name: Option<&'static str>,
-        cookie_max_age: Option<u64>,
-        #[cfg(feature = "signed")] signing_key: Option<Arc<Key>>,
-    ) -> Self {
-        #[cfg(not(feature = "axum"))]
-        let _ = cookie_name;
-        #[cfg(all(feature = "signed", not(feature = "axum")))]
-        let _ = signing_key;
+struct SessionState {
+    lifecycle: SessionLifecycle,
+    reissue_cookie: bool,
+    id: Option<Id>,
+    pending_id: Option<Id>,
+    /// Cookie `Max-Age`: `Some(seconds)` persistent, `None` session cookie.
+    cookie_max_age: Option<u64>,
+}
 
-        Self {
-            state: AtomicU8::new(0),
-            reissue_cookie: AtomicBool::new(false),
-            id: RwLock::new(None),
-            pending_id: RwLock::new(None),
-            cookie_max_age: RwLock::new(cookie_max_age),
-            #[cfg(feature = "axum")]
-            cookie_name,
-            cookies: OnceLock::new(),
-            store,
-            #[cfg(all(feature = "signed", feature = "axum"))]
-            signing_key,
+impl SessionState {
+    fn issued_max_age(&self) -> Option<u64> {
+        if self.reissue_cookie {
+            self.cookie_max_age
+        } else {
+            None
         }
     }
 
-    pub(crate) fn is_changed(&self) -> bool {
-        self.state.load(Ordering::Relaxed) == SESSION_STATE_CHANGED
+    fn stamped_id(&self) -> Option<Id> {
+        let id = self.id.clone()?;
+        Some(id.with_issued_max_age(self.issued_max_age()))
     }
 
-    pub(crate) fn is_deleted(&self) -> bool {
-        self.state.load(Ordering::Relaxed) == SESSION_STATE_DELETED
+    fn get_or_create_id(&mut self) -> Id {
+        if let Some(id) = self.id.as_ref() {
+            return id.clone();
+        }
+
+        let id = Id::new();
+        self.reissue_cookie = true;
+        self.id = Some(id.clone());
+        id
+    }
+}
+
+pub(crate) struct Inner<T> {
+    state: Mutex<SessionState>,
+    cookies: OnceLock<Cookies>,
+    cookie_options: Arc<CookieOptions>,
+    store: Arc<T>,
+}
+
+impl<T> Inner<T> {
+    pub(crate) fn new(store: Arc<T>, cookie_options: Arc<CookieOptions>) -> Self {
+        let cookie_max_age = cookie_options.max_age;
+        Self {
+            state: Mutex::new(SessionState {
+                lifecycle: SessionLifecycle::Clean,
+                reissue_cookie: false,
+                id: None,
+                pending_id: None,
+                cookie_max_age,
+            }),
+            cookies: OnceLock::new(),
+            cookie_options,
+            store,
+        }
     }
 
-    /// The session id, stamped with the cookie lifetime currently in force.
+    /// Initializes the session from request cookies on first extraction.
     ///
-    /// Stamping happens here rather than where the id is stored so that
-    /// [`Session::set_expiration`] is picked up by anything that reads the id
-    /// afterwards. A store is only ever handed an `Id`, so this is how the
-    /// cookie's `max_age` reaches one that needs it.
-    pub(crate) fn get_id(&self) -> Option<Id> {
-        let max_age = self.get_cookie_max_age();
-        self.id.read().clone().map(|id| id.with_max_age(max_age))
+    /// Subsequent extractions within the same request are no-ops so mutations
+    /// (such as `regenerate` or `set` in middleware) are never clobbered.
+    #[cfg(feature = "axum")]
+    pub(crate) fn init_from_cookies(&self, cookies: &Cookies) {
+        if self.cookies.set(cookies.clone()).is_err() {
+            return;
+        }
+
+        if let Some(cookie) = self.cookie_options.get_cookie(cookies) {
+            let session_id = cookie
+                .value()
+                .parse::<Id>()
+                .map_err(|err| tracing::warn!(err = %err, "malformed session id"))
+                .ok();
+            self.state.lock().id = session_id;
+        }
     }
 
-    pub(crate) fn get_or_set_id(&self) -> Id {
-        let max_age = self.get_cookie_max_age();
-        self.id
-            .write()
-            .get_or_insert_with(|| {
-                self.set_reissue_cookie();
-                Id::default()
-            })
+    /// Acquires the current `Id` (minting one if needed) and peeks any staged rename `Id`.
+    ///
+    /// The staged `Id` is left in place until the store write succeeds so a transient
+    /// failure does not drop the pending rename.
+    fn prepare_write(&self) -> (Id, Option<Id>) {
+        let mut state = self.state.lock();
+        let current = state.get_or_create_id();
+        let current = current.with_issued_max_age(state.issued_max_age());
+        let pending = state
+            .pending_id
             .clone()
-            .with_max_age(max_age)
+            .map(|id| id.with_issued_max_age(state.cookie_max_age));
+        (current, pending)
     }
 
-    #[cfg(feature = "axum")]
-    pub(crate) fn set_id(&self, id: Option<Id>) {
-        *self.id.write() = id;
+    fn commit_rename(&self, new_id: Id) {
+        let mut state = self.state.lock();
+        if state.pending_id.as_ref() == Some(&new_id) {
+            state.pending_id = None;
+        }
+        state.id = Some(new_id);
+        state.reissue_cookie = true;
+        state.lifecycle = SessionLifecycle::Changed;
     }
 
-    pub(crate) fn set_pending_id(&self, id: Option<Id>) {
-        *self.pending_id.write() = id;
+    fn mark_changed(&self) {
+        self.state.lock().lifecycle = SessionLifecycle::Changed;
     }
 
-    pub(crate) fn take_pending_id(&self) -> Option<Id> {
-        let max_age = self.get_cookie_max_age();
-        self.pending_id
-            .write()
-            .take()
-            .map(|id| id.with_max_age(max_age))
+    fn mark_deleted(&self) {
+        let mut state = self.state.lock();
+        state.lifecycle = SessionLifecycle::Deleted;
+        state.id = None;
+        state.pending_id = None;
+        state.reissue_cookie = false;
     }
 
-    pub(crate) fn set_changed(&self) {
-        self.state.store(SESSION_STATE_CHANGED, Ordering::Relaxed);
-    }
+    pub(crate) fn apply_response_cookies(&self) {
+        let Some(cookies) = self.cookies.get() else {
+            return;
+        };
 
-    pub(crate) fn set_reissue_cookie(&self) {
-        self.reissue_cookie.store(true, Ordering::Relaxed);
-    }
+        let (lifecycle, reissue, id, max_age) = {
+            let state = self.state.lock();
+            (
+                state.lifecycle,
+                state.reissue_cookie,
+                state.id.clone(),
+                state.cookie_max_age,
+            )
+        };
 
-    pub(crate) fn should_reissue_cookie(&self) -> bool {
-        self.reissue_cookie.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn set_deleted(&self) {
-        self.state.store(SESSION_STATE_DELETED, Ordering::Relaxed);
-    }
-
-    pub(crate) fn get_cookies(&self) -> Option<&Cookies> {
-        self.cookies.get()
-    }
-
-    #[cfg(feature = "axum")]
-    pub(crate) fn set_cookies_if_empty(&self, cookies: Cookies) -> bool {
-        self.cookies.set(cookies).is_ok()
-    }
-
-    pub(crate) fn get_cookie_max_age(&self) -> Option<u64> {
-        *self.cookie_max_age.read()
+        match lifecycle {
+            SessionLifecycle::Deleted => self.cookie_options.remove_cookie(cookies),
+            SessionLifecycle::Changed if reissue => {
+                if let Some(id) = id {
+                    self.cookie_options.apply_cookie(&id, max_age, cookies);
+                }
+            }
+            _ => {}
+        }
     }
 }

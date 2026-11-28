@@ -1,32 +1,16 @@
-use crate::store::Error;
-use crate::store::postgres::PostgresStore;
-use sqlx::PgPool;
+use crate::store::postgres::{CleanupGuard, PostgresStore, Queries};
+use crate::store::{Error, validate_identifier};
+use sqlx::{AssertSqlSafe, PgPool};
+use std::sync::Arc;
 use std::time::Duration;
 
-fn validate_identifier(name: &str) -> Result<(), Error> {
-    if name.is_empty() || name.len() > 63 {
-        return Err(Error::Backend(format!(
-            "invalid identifier {name:?}: must be 1-63 bytes"
-        )));
-    }
-    let mut chars = name.chars();
-    let first = chars.next().unwrap();
-    if !(first.is_ascii_alphabetic() || first == '_') {
-        return Err(Error::Backend(format!(
-            "invalid identifier {name:?}: must start with a letter or underscore"
-        )));
-    }
-    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return Err(Error::Backend(format!(
-            "invalid identifier {name:?}: only ASCII alphanumerics and underscore allowed"
-        )));
-    }
-    Ok(())
-}
+const PG_MAX_IDENTIFIER_LEN: usize = 63;
 
-/// A builder for creating a `PostgresStore`.
+/// A builder for creating a [`PostgresStore`].
 ///
-/// This allows for customizing the table and schema names for session storage.
+/// This allows customizing the table name, schema name, and cleanup interval
+/// for session storage.
+#[derive(Debug)]
 pub struct PostgresStoreBuilder {
     pool: PgPool,
     table_name: String,
@@ -47,7 +31,7 @@ impl PostgresStoreBuilder {
         }
     }
 
-    /// Create the session tables (and schema, if configured) on `build()`.
+    /// Create the session table (and schema, if configured) on `build()`.
     ///
     /// Defaults to `false`. Enable for development or when no external
     /// migration system manages the schema.
@@ -56,10 +40,10 @@ impl PostgresStoreBuilder {
         self
     }
 
-    /// Sets a custom table name for the session store. Defaults to "t_sessions".
+    /// Sets a custom table name for the session store. Defaults to `"t_sessions"`.
     pub fn table_name(mut self, table_name: impl Into<String>) -> Result<Self, Error> {
         let name = table_name.into();
-        validate_identifier(&name)?;
+        validate_identifier(&name, PG_MAX_IDENTIFIER_LEN)?;
         self.table_name = name;
         Ok(self)
     }
@@ -67,35 +51,38 @@ impl PostgresStoreBuilder {
     /// Sets a custom schema name for the session store.
     pub fn schema_name(mut self, schema_name: impl Into<String>) -> Result<Self, Error> {
         let name = schema_name.into();
-        validate_identifier(&name)?;
+        validate_identifier(&name, PG_MAX_IDENTIFIER_LEN)?;
         self.schema_name = Some(name);
         Ok(self)
     }
 
     /// Sets the interval for the background task that cleans up expired sessions.
     ///
-    /// If this is not set, the cleanup task defaults to running every 5 minutes.
+    /// If not set, the cleanup task defaults to running every 5 minutes.
     pub fn cleanup_interval(mut self, interval: Duration) -> Self {
         self.cleanup_interval = Some(interval);
         self
     }
 
-    /// Builds the `PostgresStore`, creating the schema and table if they don't exist.
-    pub async fn build(self) -> Result<PostgresStore, sqlx::Error> {
+    /// Builds the [`PostgresStore`], creating the schema and table if configured.
+    pub async fn build(self) -> Result<PostgresStore, Error> {
         let table_name = if let Some(schema) = &self.schema_name {
-            format!("\"{}\".\"{}\"", schema, self.table_name)
+            format!("\"{schema}\".\"{}\"", self.table_name)
         } else {
             format!("\"{}\"", self.table_name)
         };
 
         if self.create_table {
             if let Some(schema) = &self.schema_name {
-                sqlx::query(&format!("create schema if not exists \"{schema}\""))
-                    .execute(&self.pool)
-                    .await?;
+                sqlx::query(AssertSqlSafe(format!(
+                    "create schema if not exists \"{schema}\""
+                )))
+                .execute(&self.pool)
+                .await?;
             }
 
-            sqlx::raw_sql(&format!(
+            // Primary key (session_id, field) already indexes lookups by session_id.
+            sqlx::raw_sql(AssertSqlSafe(format!(
                 r#"
                 create table if not exists {table_name} (
                     session_id text not null,
@@ -106,34 +93,32 @@ impl PostgresStoreBuilder {
                     primary key (session_id, field)
                 );
 
-                create index if not exists idx_sessions_session_id on {table_name}(session_id);
                 create index if not exists idx_sessions_expires_at on {table_name}(expires_at);
                 "#
-            ))
+            )))
             .execute(&self.pool)
             .await?;
         }
 
+        let queries = Arc::new(Queries::new(&table_name));
         let pool = self.pool.clone();
-        let t_name = table_name.clone();
+        let cleanup_query = queries.cleanup_expired.clone();
         let interval = self.cleanup_interval.unwrap_or(Duration::from_secs(60 * 5));
 
         let cleanup_task = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-            let query = format!("delete from {t_name} where expires_at < now()");
-
             loop {
                 ticker.tick().await;
-                let _ = sqlx::query(&query).execute(&pool).await;
+                let _ = sqlx::query(cleanup_query.clone()).execute(&pool).await;
             }
         });
 
         Ok(PostgresStore {
             pool: self.pool,
-            table_name,
-            cleanup_task: Some(cleanup_task),
+            queries,
+            _cleanup: Arc::new(CleanupGuard(cleanup_task)),
         })
     }
 }

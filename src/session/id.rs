@@ -1,25 +1,23 @@
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 #[cfg(feature = "scylla-store")]
 use parking_lot::RwLock;
 use rand::Rng;
 use rand::prelude::StdRng;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cell::RefCell;
-use std::fmt::Display;
+use std::fmt::{self, Debug, Display};
 use std::hash::{Hash, Hasher};
-use std::str::FromStr;
+use std::str::{self, FromStr};
 #[cfg(feature = "scylla-store")]
 use std::sync::Arc;
-use std::{fmt, str};
 
 thread_local! {
     static RNG: RefCell<StdRng> = RefCell::new(rand::make_rng());
 }
 
 /// Encoded length of an id: 128 bits as unpadded base64url.
-const LEN: usize = 22;
+pub(crate) const LEN: usize = 22;
 
 /// Leading characters an id hands down to its successor. Four characters are
 /// exactly three bytes, so the splice stays valid base64url and leaves 104
@@ -31,16 +29,16 @@ fn random_encoded() -> [u8; LEN] {
     RNG.with(|rng| rng.borrow_mut().fill_bytes(&mut raw));
 
     let mut encoded = [0u8; LEN];
-    let _ = BASE64_URL_SAFE_NO_PAD.encode_slice(raw, &mut encoded);
+    let _ = URL_SAFE_NO_PAD.encode_slice(raw, &mut encoded);
     encoded
 }
 
-fn as_str_unchecked(bytes: &[u8; LEN]) -> &str {
-    str::from_utf8(bytes).expect("Encoded Id is valid UTF-8")
+/// Converts validated ASCII base64url bytes into a `&str`.
+fn bytes_as_str(bytes: &[u8; LEN]) -> &str {
+    str::from_utf8(bytes).expect("encoded id is always valid ASCII/UTF-8")
 }
 
-/// Only base64url characters survive this, and those are all ASCII, which is
-/// what lets [`Id::as_str`] convert without checking.
+/// Validates that `bytes` is a 22-byte unpadded base64url string (always ASCII).
 fn validate_encoded(bytes: &[u8]) -> Result<[u8; LEN], &'static str> {
     let encoded: [u8; LEN] = bytes
         .try_into()
@@ -68,7 +66,14 @@ impl MappingId {
 
     #[inline]
     pub(crate) fn as_str(&self) -> &str {
-        as_str_unchecked(&self.0)
+        bytes_as_str(&self.0)
+    }
+}
+
+#[cfg(feature = "scylla-store")]
+impl Debug for MappingId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("MappingId").field(&self.as_str()).finish()
     }
 }
 
@@ -87,28 +92,46 @@ pub struct Id {
     cookie_id: [u8; LEN],
     #[cfg(feature = "scylla-store")]
     mapping_id: Arc<RwLock<Option<[u8; LEN]>>>,
-    max_age: Option<u64>,
+    /// The `Max-Age` of the cookie this response sends for the id, when it sends
+    /// one with a `Max-Age`. `None` when the cookie has none, or when the client
+    /// keeps the cookie it already holds: its lifetime was set by an earlier
+    /// response, so [`CookieOptions::max_age`](crate::CookieOptions::max_age)
+    /// says nothing about it.
+    #[cfg(feature = "scylla-store")]
+    issued_max_age: Option<u64>,
 }
 
 impl Default for Id {
     fn default() -> Self {
-        Self::new(random_encoded())
+        Self::new()
     }
 }
 
 impl Id {
-    fn new(cookie_id: [u8; LEN]) -> Self {
+    /// Generates a new random session identifier.
+    pub fn new() -> Self {
+        Self::from_encoded(random_encoded())
+    }
+
+    fn from_encoded(cookie_id: [u8; LEN]) -> Self {
         Self {
             cookie_id,
             #[cfg(feature = "scylla-store")]
             mapping_id: Arc::new(RwLock::new(None)),
-            max_age: None,
+            #[cfg(feature = "scylla-store")]
+            issued_max_age: None,
         }
     }
 
     #[inline]
     pub fn as_str(&self) -> &str {
-        as_str_unchecked(&self.cookie_id)
+        bytes_as_str(&self.cookie_id)
+    }
+
+    #[inline]
+    #[cfg(feature = "moka-store")]
+    pub(crate) fn as_bytes(&self) -> [u8; LEN] {
+        self.cookie_id
     }
 
     /// A fresh id for this session to move to. It keeps this id's first
@@ -117,7 +140,7 @@ impl Id {
     pub(crate) fn successor(&self) -> Self {
         let mut cookie_id = random_encoded();
         cookie_id[..LINEAGE_LEN].copy_from_slice(&self.cookie_id[..LINEAGE_LEN]);
-        Self::new(cookie_id)
+        Self::from_encoded(cookie_id)
     }
 
     #[inline]
@@ -140,14 +163,27 @@ impl Id {
 
     #[inline]
     #[cfg(feature = "scylla-store")]
-    pub(crate) fn max_age(&self) -> Option<u64> {
-        self.max_age
+    pub(crate) fn issued_max_age(&self) -> Option<u64> {
+        self.issued_max_age
     }
 
     #[inline]
-    pub(crate) fn with_max_age(mut self, max_age: Option<u64>) -> Self {
-        self.max_age = max_age;
+    #[cfg(feature = "scylla-store")]
+    pub(crate) fn with_issued_max_age(mut self, max_age: Option<u64>) -> Self {
+        self.issued_max_age = max_age;
         self
+    }
+
+    #[inline]
+    #[cfg(not(feature = "scylla-store"))]
+    pub(crate) fn with_issued_max_age(self, _max_age: Option<u64>) -> Self {
+        self
+    }
+}
+
+impl Debug for Id {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Id").field(&self.as_str()).finish()
     }
 }
 
@@ -175,7 +211,7 @@ impl FromStr for Id {
     type Err = &'static str;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(Self::new(validate_encoded(s.as_bytes())?))
+        Ok(Self::from_encoded(validate_encoded(s.as_bytes())?))
     }
 }
 
@@ -189,7 +225,7 @@ impl<'de> Deserialize<'de> for Id {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let cookie_id = <[u8; LEN]>::deserialize(deserializer)?;
         validate_encoded(&cookie_id)
-            .map(Self::new)
+            .map(Self::from_encoded)
             .map_err(serde::de::Error::custom)
     }
 }
@@ -199,8 +235,12 @@ impl<'de> Deserialize<'de> for Id {
 #[cfg(feature = "redis-store")]
 impl From<&Id> for fred::types::Key {
     fn from(value: &Id) -> Self {
-        let (lineage, rest) = value.as_str().split_at(LINEAGE_LEN);
-        format!("{{{lineage}}}{rest}").into()
+        let mut buf = [0u8; LEN + 2];
+        buf[0] = b'{';
+        buf[1..1 + LINEAGE_LEN].copy_from_slice(&value.cookie_id[..LINEAGE_LEN]);
+        buf[1 + LINEAGE_LEN] = b'}';
+        buf[2 + LINEAGE_LEN..].copy_from_slice(&value.cookie_id[LINEAGE_LEN..]);
+        buf.as_slice().into()
     }
 }
 
@@ -254,8 +294,11 @@ mod tests {
 
         let mut id = first.clone();
         for _ in 0..16 {
+            let key = Key::from(&id);
+            let (lineage, rest) = id.as_str().split_at(LINEAGE_LEN);
+            assert_eq!(key.as_bytes(), format!("{{{lineage}}}{rest}").as_bytes());
             assert_eq!(
-                redis_keyslot(Key::from(&id).as_bytes()),
+                redis_keyslot(key.as_bytes()),
                 slot,
                 "the key must hash on its lineage alone"
             );

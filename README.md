@@ -61,7 +61,7 @@ async fn main() {
 async fn handler(session: Session<RedisStore<Client>>) -> String {
     let count: Option<i32> = session.get("count").await.unwrap();
     let new_count = count.unwrap_or(0) + 1;
-    session.set("count", &new_count, Ttl::new(3600).unwrap(), None).await.unwrap();
+    session.set("count", &new_count, Ttl::new(3600).unwrap()).await.unwrap();
     format!("You've visited this page {} times", new_count)
 }
 # }
@@ -95,14 +95,14 @@ async fn handler(session: Session<MokaStore>) {
     }
 
     // Insert or overwrite a field, with its own TTL
-    session.set("key", &"new_value", hour, None).await.unwrap();
+    session.set("key", &"new_value", hour).await.unwrap();
 
     // Give a field a new lease of life, reporting whether it was still live
     let extended: bool = session.expire_field("key", hour).await.unwrap();
 
     // Prepare a new session id before a write, to prevent session fixation
     let new_id = session.prepare_regenerate();
-    session.set("key", &"value_with_new_id", hour, None).await.unwrap();
+    session.set("key", &"value_with_new_id", hour).await.unwrap();
 
     // Remove a single field, reporting whether it was there to remove
     let removed: bool = session.remove("key").await.unwrap();
@@ -140,7 +140,7 @@ use ruts::store::moka::MokaStore;
 
 async fn handler(session: Session<MokaStore>) {
     // Writing with a zero TTL removes the field instead of persisting it.
-    session.set("hero", &"Thor", Ttl::ZERO, None).await.unwrap();
+    session.set("hero", &"Thor", Ttl::ZERO).await.unwrap();
 
     // Expiring with a zero TTL removes the field rather than extending it.
     let removed: bool = session.expire_field("hero", Ttl::ZERO).await.unwrap();
@@ -304,7 +304,12 @@ where sessions can have long lifespans but should only occupy expensive cache me
 when actively being used, thus balancing performance and durability.
 
 Reads try the hot store first; a miss falls through to the cold store and warms the
-cache with what it finds. Writes go to both.
+cache with what it finds. Plain `Ttl` writes go to both tiers with the same TTL, or
+you can control placement per field using `LayeredTtl` helpers on `Ttl`:
+
+- `ttl.with_hot_ttl(hot)` — persist in cold for `ttl`, cap the hot cache at `min(hot, ttl)`.
+- `ttl.cold_only()` — write only to the cold store and never cache on reads.
+- `ttl.hot_only()` — write only to the hot cache without touching the cold store.
 
 **Note**: Requires the `layered-store` feature alongside your chosen combination of hot
 and cold backend stores (e.g., `redis-store` and `postgres-store`, or `redis-store`
@@ -339,14 +344,21 @@ async fn handler(session: MySession) {
 
     // The cold store (Postgres) will get the long-term expiry,
     // but the hot store (Redis) will be capped at the shorter TTL.
-    session.set("user", &user, long_term_expiry, Some(short_term_hot_cache_expiry))
+    session
+        .set("user", &user, long_term_expiry.with_hot_ttl(short_term_hot_cache_expiry))
         .await
         .unwrap();
 
-    // A hot-cache TTL of zero keeps a field out of the hot store entirely: it is
-    // persisted in the cold store and read from there, but never cached in the
-    // hot store.
-    session.set("idempotency-key", &user, long_term_expiry, Some(Ttl::ZERO))
+    // Cold-only: persisted in the cold store and read from there,
+    // never cached in the hot store.
+    session
+        .set("idempotency-key", &user, long_term_expiry.cold_only())
+        .await
+        .unwrap();
+
+    // Hot-only: stored only in the hot cache without touching the cold store.
+    session
+        .set("csrf", &"token", short_term_hot_cache_expiry.hot_only())
         .await
         .unwrap();
 }
@@ -366,7 +378,7 @@ To use `MessagePack` instead of the default `bincode`, add this to your `Cargo.t
 
 ```toml
 [dependencies]
-ruts = { version = "0.12", default-features = false, features = ["axum", "messagepack"] }
+ruts = { version = "0.14", default-features = false, features = ["axum", "messagepack"] }
 ```
 
 Cargo features are additive, so enabling `messagepack` without turning the
@@ -377,6 +389,9 @@ The two formats are not wire-compatible. Switching backends on a store that
 already holds sessions invalidates every field in it.
 
 ## Cookie Configuration
+
+`SessionLayer::new(store)` uses `CookieOptions::default()` if `with_cookie_options`
+is not called. To customize the cookie attributes:
 
 ```rust
 use ruts::CookieOptions;
@@ -400,7 +415,7 @@ feature in your `Cargo.toml`:
 
 ```toml
 [dependencies]
-ruts = { version = "0.12", features = ["signed"] }
+ruts = { version = "0.14", features = ["signed"] }
 ```
 
 Then you can provide a `ruts::Key` (A re-export of `tower_cookies::Key`)

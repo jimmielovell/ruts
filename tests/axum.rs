@@ -5,6 +5,8 @@ use axum::{
     Json, Router,
     body::Body,
     http::{Request, StatusCode},
+    middleware::{self, Next},
+    response::Response,
     routing::get,
 };
 use http::header::{COOKIE, SET_COOKIE};
@@ -26,7 +28,7 @@ async fn insert_handler(session: Session<MokaStore>) -> Result<String, StatusCod
     // Field TTL (60) is deliberately different from the cookie Max-Age (15):
     // the response cookie must reflect the configured Max-Age, not this TTL.
     session
-        .set("data", &data, Ttl::new(60).unwrap(), None)
+        .set("data", &data, Ttl::new(60).unwrap())
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -44,7 +46,7 @@ async fn get_handler(session: Session<MokaStore>) -> Result<Json<Option<TestData
 
 async fn delete_handler(session: Session<MokaStore>) -> Result<String, StatusCode> {
     session
-        .set("data", &create_test_data(), Ttl::new(60).unwrap(), None)
+        .set("data", &create_test_data(), Ttl::new(60).unwrap())
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     session
@@ -58,11 +60,31 @@ async fn delete_handler(session: Session<MokaStore>) -> Result<String, StatusCod
 async fn extend_handler(session: Session<MokaStore>) -> Result<String, StatusCode> {
     session.set_expiration(EXTENDED_MAX_AGE);
     session
-        .set("data", &create_test_data(), Ttl::new(60).unwrap(), None)
+        .set("data", &create_test_data(), Ttl::new(60).unwrap())
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     Ok("extended".to_string())
+}
+
+async fn extend_only_handler(session: Session<MokaStore>) -> Result<String, StatusCode> {
+    session.set_expiration(EXTENDED_MAX_AGE);
+    Ok("extended-only".to_string())
+}
+
+async fn delete_then_set_handler(session: Session<MokaStore>) -> Result<String, StatusCode> {
+    let deleted = session
+        .delete()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    assert!(deleted);
+
+    session
+        .set("data", &create_test_data(), Ttl::new(60).unwrap())
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok("recreated".to_string())
 }
 
 async fn remove_handler(session: Session<MokaStore>) -> Result<String, StatusCode> {
@@ -78,7 +100,7 @@ pub async fn run_session_operations<S: SessionStore>(session: &Session<S>) {
     let test_data = create_test_data();
 
     session
-        .set("test", &test_data, Ttl::new(3600).unwrap(), None)
+        .set("test", &test_data, Ttl::new(3600).unwrap())
         .await
         .unwrap();
 
@@ -88,7 +110,7 @@ pub async fn run_session_operations<S: SessionStore>(session: &Session<S>) {
     let mut new_data = test_data.clone();
     new_data.f2 = "New Name".to_string();
     session
-        .set("test", &new_data, Ttl::new(3600).unwrap(), None)
+        .set("test", &new_data, Ttl::new(3600).unwrap())
         .await
         .unwrap();
 
@@ -107,7 +129,7 @@ pub async fn run_session_operations<S: SessionStore>(session: &Session<S>) {
     );
 
     session
-        .set("test", &new_data, Ttl::new(3600).unwrap(), None)
+        .set("test", &new_data, Ttl::new(3600).unwrap())
         .await
         .unwrap();
 
@@ -135,7 +157,7 @@ pub async fn run_session_uninitialized<S: SessionStore>(session: &Session<S>) {
 
 pub async fn run_session_expire_field<S: SessionStore>(session: &Session<S>) {
     session
-        .set("f", &create_test_data(), Ttl::new(60).unwrap(), None)
+        .set("f", &create_test_data(), Ttl::new(60).unwrap())
         .await
         .unwrap();
     assert!(
@@ -154,7 +176,7 @@ pub async fn run_session_expire_field<S: SessionStore>(session: &Session<S>) {
 
 pub async fn run_session_regenerate<S: SessionStore>(store: &S, session: &Session<S>) {
     session
-        .set("k", &create_test_data(), Ttl::new(3600).unwrap(), None)
+        .set("k", &create_test_data(), Ttl::new(3600).unwrap())
         .await
         .unwrap();
     let old = session.id().unwrap();
@@ -178,7 +200,7 @@ pub async fn run_session_prepare_regenerate<S: SessionStore>(store: &S, session:
     let test_data = create_test_data();
 
     session
-        .set("test1", &test_data, Ttl::new(3600).unwrap(), None)
+        .set("test1", &test_data, Ttl::new(3600).unwrap())
         .await
         .unwrap();
     let original_id = session.id().unwrap();
@@ -189,7 +211,7 @@ pub async fn run_session_prepare_regenerate<S: SessionStore>(store: &S, session:
 
     // This set both renames the session to the prepared id and writes test2.
     session
-        .set("test2", &new_data, Ttl::new(3600).unwrap(), None)
+        .set("test2", &new_data, Ttl::new(3600).unwrap())
         .await
         .unwrap();
 
@@ -217,8 +239,6 @@ pub async fn run_session_prepare_regenerate<S: SessionStore>(store: &S, session:
 async fn ops_handler(session: Session<MokaStore>) -> Result<String, StatusCode> {
     run_session_operations(&session).await;
     run_session_expire_field(&session).await;
-    // run_session_prepare_regenerate(&session).await;
-    // run_session_regenerate(&session).await;
     Ok("ok".to_string())
 }
 
@@ -226,7 +246,7 @@ async fn test_regen_handler(session: Session<MokaStore>) -> Result<String, Statu
     let test_data = create_test_data();
 
     session
-        .set("test1", &test_data, Ttl::new(3600).unwrap(), None)
+        .set("test1", &test_data, Ttl::new(3600).unwrap())
         .await
         .unwrap();
     let original_id = session.id().unwrap();
@@ -237,7 +257,7 @@ async fn test_regen_handler(session: Session<MokaStore>) -> Result<String, Statu
 
     // This set both renames the session to the prepared id and writes test2.
     session
-        .set("test2", &new_data, Ttl::new(3600).unwrap(), None)
+        .set("test2", &new_data, Ttl::new(3600).unwrap())
         .await
         .unwrap();
 
@@ -272,7 +292,9 @@ pub fn create_axum_app() -> Router {
         .route("/set", get(insert_handler))
         .route("/get", get(get_handler))
         .route("/delete", get(delete_handler))
+        .route("/delete-then-set", get(delete_then_set_handler))
         .route("/extend", get(extend_handler))
+        .route("/extend-only", get(extend_only_handler))
         .route("/remove", get(remove_handler))
         .route("/test_ops", get(ops_handler))
         .route("/test_regen", get(test_regen_handler))
@@ -309,6 +331,29 @@ async fn test_session_extraction_new_session() {
         cookie_str.contains(&format!("Max-Age={COOKIE_MAX_AGE}")),
         "cookie Max-Age must be the configured {COOKIE_MAX_AGE}, not the field TTL 60; got: {cookie_str}"
     );
+}
+
+#[tokio::test]
+async fn test_session_layer_works_with_default_cookie_options() {
+    let store = Arc::new(MokaStoreBuilder::new().build());
+    let app = Router::new()
+        .route("/set", get(insert_handler))
+        .layer(SessionLayer::new(store))
+        .layer(CookieManagerLayer::new());
+
+    let response = app
+        .oneshot(Request::builder().uri("/set").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie_str = response
+        .headers()
+        .get(SET_COOKIE)
+        .expect("default CookieOptions should emit Set-Cookie")
+        .to_str()
+        .unwrap();
+    assert!(cookie_str.contains("id="));
 }
 
 #[tokio::test]
@@ -414,6 +459,106 @@ async fn test_set_expiration_reissues_the_cookie_with_its_lifetime() {
     assert!(
         reissued.contains(&format!("Max-Age={EXTENDED_MAX_AGE}")),
         "got: {reissued}"
+    );
+}
+
+#[tokio::test]
+async fn test_set_expiration_alone_reissues_the_cookie() {
+    let app = create_axum_app();
+    let cookie = new_session_cookie(&app).await;
+
+    let reissued = set_cookie_after(&app, "/extend-only", &cookie)
+        .await
+        .expect("set_expiration alone must reissue the cookie");
+    assert!(
+        reissued.starts_with(&format!("{cookie};")),
+        "same id, got: {reissued}"
+    );
+    assert!(
+        reissued.contains(&format!("Max-Age={EXTENDED_MAX_AGE}")),
+        "got: {reissued}"
+    );
+}
+
+#[tokio::test]
+async fn test_delete_followed_by_set_creates_fresh_session() {
+    let app = create_axum_app();
+    let old_cookie = new_session_cookie(&app).await;
+
+    let recreated = set_cookie_after(&app, "/delete-then-set", &old_cookie)
+        .await
+        .expect("set after delete must emit a fresh session cookie");
+    assert!(
+        !recreated.starts_with(&format!("{old_cookie};")),
+        "fresh session must get a new id, got: {recreated}"
+    );
+    assert!(!recreated.contains("Max-Age=0"));
+}
+
+#[tokio::test]
+async fn test_reextracting_session_in_middleware_and_handler_preserves_mutations() {
+    async fn regenerate_middleware(
+        session: Session<MokaStore>,
+        req: Request<Body>,
+        next: Next,
+    ) -> Response {
+        if session.id().is_some() {
+            session.regenerate().await.unwrap();
+        }
+        next.run(req).await
+    }
+
+    async fn read_after_middleware(session: Session<MokaStore>) -> Json<Option<TestData>> {
+        Json(session.get("data").await.unwrap())
+    }
+
+    let cookie_options = CookieOptions::build()
+        .name("test_sess")
+        .max_age(COOKIE_MAX_AGE)
+        .path("/");
+    let store = Arc::new(MokaStoreBuilder::new().build());
+    let session_layer = SessionLayer::new(store).with_cookie_options(cookie_options);
+
+    let app = Router::new()
+        .route("/set", get(insert_handler))
+        .route(
+            "/rotated",
+            get(read_after_middleware).layer(middleware::from_fn(regenerate_middleware)),
+        )
+        .layer(session_layer)
+        .layer(CookieManagerLayer::new());
+
+    let old_cookie = new_session_cookie(&app).await;
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/rotated")
+                .header(COOKIE, &old_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let set_cookie = response
+        .headers()
+        .get(SET_COOKIE)
+        .expect("regenerated cookie must be reissued")
+        .to_str()
+        .unwrap();
+    assert!(
+        !set_cookie.starts_with(&format!("{old_cookie};")),
+        "second extraction must not overwrite regenerated id"
+    );
+
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(body.to_vec()).unwrap(),
+        r#"{"f1":1,"f2":"Test"}"#
     );
 }
 

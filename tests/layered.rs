@@ -40,7 +40,7 @@ async fn setup_parts() -> (Hot, Arc<Store>) {
         }
         Err(_) => Client::default(),
     };
-    let _ = client.connect();
+    drop(client.connect());
     client.wait_for_connect().await.unwrap();
     let _: Result<(), fred::error::Error> = client.flushall(false).await;
 
@@ -81,13 +81,12 @@ async fn test_layered_zero_hot_ttl_is_never_cached() {
             &id,
             "cached",
             &cached,
-            field_ttl,
-            Some(Ttl::new(30).unwrap()),
+            field_ttl.with_hot_ttl(Ttl::new(30).unwrap()),
         )
         .await
         .unwrap();
     store
-        .set(&id, "never", &never, field_ttl, Some(Ttl::ZERO))
+        .set(&id, "never", &never, field_ttl.cold_only())
         .await
         .unwrap();
 
@@ -125,11 +124,11 @@ async fn test_layered_read_survives_a_nearly_expired_field() {
     let data = common::create_test_data();
 
     store
-        .set(&id, "keep", &data, Ttl::new(60).unwrap(), None)
+        .set(&id, "keep", &data, Ttl::new(60).unwrap())
         .await
         .unwrap();
     store
-        .set(&id, "doomed", &data, Ttl::new(1).unwrap(), None)
+        .set(&id, "doomed", &data, Ttl::new(1).unwrap())
         .await
         .unwrap();
 
@@ -153,16 +152,16 @@ async fn test_layered_zero_field_ttl_clears_both_tiers() {
     let data = common::create_test_data();
 
     store
-        .set(&id, "doomed", &data, ttl, Some(ttl))
+        .set(&id, "doomed", &data, ttl.with_hot_ttl(ttl))
         .await
         .unwrap();
-    store.set(&id, "keep", &data, ttl, Some(ttl)).await.unwrap();
+    store
+        .set(&id, "keep", &data, ttl.with_hot_ttl(ttl))
+        .await
+        .unwrap();
     assert!(hot.get::<TestData>(&id, "doomed").await.unwrap().is_some());
 
-    store
-        .set(&id, "doomed", &data, Ttl::ZERO, None)
-        .await
-        .unwrap();
+    store.set(&id, "doomed", &data, Ttl::ZERO).await.unwrap();
 
     assert!(
         hot.get::<TestData>(&id, "doomed").await.unwrap().is_none(),

@@ -1,11 +1,26 @@
-use crate::store::Error;
-use crate::store::scylla::{ScyllaStore, backend_error};
+use crate::store::scylla::{ScyllaStore, ScyllaStoreInner, backend_error};
+use crate::store::{Error, validate_identifier};
 use scylla::client::session::Session as ScyllaSession;
 use scylla::statement::{Consistency, SerialConsistency};
 use std::collections::HashMap;
 use std::sync::Arc;
 
 const MAPPING_TABLE_SUFFIX: &str = "_ids";
+const SCYLLA_MAX_IDENTIFIER_LEN: usize = 48;
+
+fn validate_datacenter(name: &str) -> Result<(), Error> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(Error::Backend(format!(
+            "invalid datacenter name {name:?}: must be 1-64 ASCII alphanumerics, '_', or '-'"
+        )));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone)]
 enum ReplicationStrategy {
@@ -14,44 +29,21 @@ enum ReplicationStrategy {
 }
 
 impl ReplicationStrategy {
-    fn as_cql(&self) -> String {
+    fn as_cql(&self) -> Result<String, Error> {
         match self {
-            Self::Simple(rf) => {
-                format!(
-                    "{{'class': 'SimpleStrategy', 'replication_factor': {}}}",
-                    rf
-                )
-            }
+            Self::Simple(rf) => Ok(format!(
+                "{{'class': 'SimpleStrategy', 'replication_factor': {rf}}}"
+            )),
             Self::NetworkTopology(dcs) => {
-                let dcs_str = dcs
-                    .iter()
-                    .map(|(dc, rf)| format!(", '{}': {}", dc, rf))
-                    .collect::<String>();
-                format!("{{'class': 'NetworkTopologyStrategy'{}}}", dcs_str)
+                let mut dcs_str = String::new();
+                for (dc, rf) in dcs {
+                    validate_datacenter(dc)?;
+                    dcs_str.push_str(&format!(", '{dc}': {rf}"));
+                }
+                Ok(format!("{{'class': 'NetworkTopologyStrategy'{dcs_str}}}"))
             }
         }
     }
-}
-
-fn validate_identifier(name: &str) -> Result<(), Error> {
-    if name.is_empty() || name.len() > 48 {
-        return Err(Error::Backend(format!(
-            "invalid identifier {name:?}: must be 1-48 bytes"
-        )));
-    }
-    let mut chars = name.chars();
-    let first = chars.next().unwrap();
-    if !(first.is_ascii_alphabetic() || first == '_') {
-        return Err(Error::Backend(format!(
-            "invalid identifier {name:?}: must start with a letter or underscore"
-        )));
-    }
-    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return Err(Error::Backend(format!(
-            "invalid identifier {name:?}: only ASCII alphanumerics and underscore allowed"
-        )));
-    }
-    Ok(())
 }
 
 #[derive(Debug)]
@@ -76,7 +68,7 @@ impl ScyllaStoreBuilder {
 
     pub fn keyspace_name(mut self, name: impl Into<String>) -> Result<Self, Error> {
         let name = name.into();
-        validate_identifier(&name)?;
+        validate_identifier(&name, SCYLLA_MAX_IDENTIFIER_LEN)?;
         self.keyspace_name = name;
         Ok(self)
     }
@@ -85,8 +77,11 @@ impl ScyllaStoreBuilder {
     /// `_ids`, so the name given here must leave room for that suffix.
     pub fn table_name(mut self, name: impl Into<String>) -> Result<Self, Error> {
         let name = name.into();
-        validate_identifier(&name)?;
-        validate_identifier(&format!("{name}{MAPPING_TABLE_SUFFIX}"))?;
+        validate_identifier(&name, SCYLLA_MAX_IDENTIFIER_LEN)?;
+        validate_identifier(
+            &format!("{name}{MAPPING_TABLE_SUFFIX}"),
+            SCYLLA_MAX_IDENTIFIER_LEN,
+        )?;
         self.table_name = name;
         Ok(self)
     }
@@ -124,12 +119,12 @@ impl ScyllaStoreBuilder {
         );
 
         if self.create_table {
+            let replication_cql = self.replication_strategy.as_cql()?;
             self.session
                 .query_unpaged(
                     format!(
-                        "create keyspace if not exists {} with replication = {}",
+                        "create keyspace if not exists {} with replication = {replication_cql}",
                         self.keyspace_name,
-                        self.replication_strategy.as_cql()
                     ),
                     (),
                 )
@@ -166,9 +161,8 @@ impl ScyllaStoreBuilder {
                 .map_err(backend_error)?;
         }
 
-        let session = self.session.clone();
-        let prepare_stmt = |cql: String, serial: bool| {
-            let session = session.clone();
+        let prepare = |cql: String, serial: bool| {
+            let session = Arc::clone(&self.session);
             async move {
                 let mut st = session.prepare(cql).await.map_err(backend_error)?;
                 st.set_consistency(Consistency::LocalQuorum);
@@ -179,77 +173,115 @@ impl ScyllaStoreBuilder {
             }
         };
 
-        let store = ScyllaStore {
-            session: self.session,
-            select_mapping_id_stmt: prepare_stmt(
-                format!("select mapping_id, ttl(mapping_id) from {ids} where cookie_id = ?"),
-                false,
+        let prepare_base = async {
+            tokio::try_join!(
+                prepare(
+                    format!("select mapping_id, ttl(mapping_id) from {ids} where cookie_id = ?"),
+                    false,
+                ),
+                prepare(
+                    format!("insert into {ids} (cookie_id, mapping_id) values (?, ?) using ttl ?"),
+                    false,
+                ),
+                prepare(
+                    format!("select value from {data} where mapping_id = ? and field = ?"),
+                    false,
+                ),
+                prepare(
+                    format!(
+                        "select writetime(value) from {data} where mapping_id = ? and field = ?"
+                    ),
+                    false,
+                ),
+                prepare(
+                    format!("select field, value from {data} where mapping_id = ?"),
+                    false,
+                ),
+                prepare(
+                    format!(
+                        "select value, hot_cache_ttl from {data} where mapping_id = ? and field = ?"
+                    ),
+                    false,
+                ),
+                prepare(
+                    format!(
+                        "insert into {data} (mapping_id, field, value, hot_cache_ttl) values (?, ?, ?, ?) using ttl ?"
+                    ),
+                    false,
+                ),
+                prepare(
+                    format!(
+                        "update {data} using ttl ? set value = ?, hot_cache_ttl = ? where mapping_id = ? and field = ? if value = ?"
+                    ),
+                    true,
+                ),
+                prepare(
+                    format!("delete from {data} where mapping_id = ? and field = ?"),
+                    false,
+                ),
+                prepare(format!("delete from {ids} where cookie_id = ?"), false),
+                prepare(format!("delete from {data} where mapping_id = ?"), false),
             )
-                .await?,
-            insert_mapping_id_stmt: prepare_stmt(
-                format!("insert into {ids} (cookie_id, mapping_id) values (?, ?) using ttl ?"),
-                false,
-            )
-                .await?,
-            select_field_stmt: prepare_stmt(
-                format!("select value from {data} where mapping_id = ? and field = ?"),
-                false,
-            )
-                .await?,
-            select_field_exists_stmt: prepare_stmt(
-                format!("select field from {data} where mapping_id = ? and field = ?"),
-                false,
-            )
-                .await?,
-            select_all_stmt: prepare_stmt(
-                format!("select field, value from {data} where mapping_id = ?"),
-                false,
-            )
-                .await?,
-            select_field_with_meta_stmt: prepare_stmt(
-                format!("select value, hot_cache_ttl from {data} where mapping_id = ? and field = ?"),
-                false,
-            )
-                .await?,
-            #[cfg(feature = "layered-store")]
-            select_all_with_meta_stmt: prepare_stmt(
+        };
+
+        #[cfg(feature = "layered-store")]
+        let (
+            (
+                select_mapping_id_stmt,
+                insert_mapping_id_stmt,
+                select_field_stmt,
+                select_field_exists_stmt,
+                select_all_stmt,
+                select_field_with_meta_stmt,
+                insert_with_ttl_stmt,
+                expire_field_stmt,
+                delete_field_stmt,
+                delete_mapping_id_stmt,
+                delete_partition_stmt,
+            ),
+            select_all_with_meta_stmt,
+        ) = tokio::try_join!(
+            prepare_base,
+            prepare(
                 format!(
                     "select field, value, hot_cache_ttl, ttl(value) from {data} where mapping_id = ?"
                 ),
                 false,
-            )
-                .await?,
-            insert_with_ttl_stmt: prepare_stmt(
-                format!(
-                    "insert into {data} (mapping_id, field, value, hot_cache_ttl) values (?, ?, ?, ?) using ttl ?"
-                ),
-                false,
-            )
-                .await?,
-            expire_field_stmt: prepare_stmt(
-                format!(
-                    "update {data} using ttl ? set value = ?, hot_cache_ttl = ? where mapping_id = ? and field = ? if value = ?"
-                ),
-                true,
-            )
-                .await?,
-            delete_field_stmt: prepare_stmt(
-                format!("delete from {data} where mapping_id = ? and field = ?"),
-                false,
-            )
-                .await?,
-            delete_all_stmt: prepare_stmt(
-                format!("delete from {ids} where cookie_id = ?"),
-                false,
-            )
-                .await?,
-            delete_partition_stmt: prepare_stmt(
-                format!("delete from {data} where mapping_id = ?"),
-                false,
-            )
-                .await?,
-        };
+            ),
+        )?;
 
-        Ok(store)
+        #[cfg(not(feature = "layered-store"))]
+        let (
+            select_mapping_id_stmt,
+            insert_mapping_id_stmt,
+            select_field_stmt,
+            select_field_exists_stmt,
+            select_all_stmt,
+            select_field_with_meta_stmt,
+            insert_with_ttl_stmt,
+            expire_field_stmt,
+            delete_field_stmt,
+            delete_mapping_id_stmt,
+            delete_partition_stmt,
+        ) = prepare_base.await?;
+
+        Ok(ScyllaStore {
+            inner: Arc::new(ScyllaStoreInner {
+                session: self.session,
+                select_mapping_id_stmt,
+                insert_mapping_id_stmt,
+                delete_mapping_id_stmt,
+                select_field_stmt,
+                select_field_exists_stmt,
+                select_all_stmt,
+                #[cfg(feature = "layered-store")]
+                select_all_with_meta_stmt,
+                select_field_with_meta_stmt,
+                insert_with_ttl_stmt,
+                expire_field_stmt,
+                delete_field_stmt,
+                delete_partition_stmt,
+            }),
+        })
     }
 }
