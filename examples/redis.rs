@@ -49,7 +49,7 @@ fn routes() -> Router {
 
                 session.prepare_regenerate();
                 session
-                    .set("app", &app_session, Ttl::new(60).unwrap(), None)
+                    .set("app", &app_session, Ttl::new(60).unwrap())
                     .await
                     .map_err(|e| e.to_string())
                     .unwrap();
@@ -59,7 +59,7 @@ fn routes() -> Router {
             "/update",
             get(|session: RedisSession| async move {
                 session
-                    .set("theme", &Theme::Light, Ttl::new(60).unwrap(), None)
+                    .set("theme", &Theme::Light, Ttl::new(60).unwrap())
                     .await
                     .map_err(|e| e.to_string())
                     .unwrap();
@@ -116,7 +116,7 @@ async fn main() {
         .http_only(true)
         .same_site(cookie::SameSite::Lax)
         .secure(true)
-        .max_age(1 * 60)
+        .max_age(60)
         .path("/");
 
     // Create session layer

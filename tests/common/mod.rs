@@ -24,18 +24,9 @@ pub async fn helper_set<S: SessionStore, T: Serialize + Send + Sync>(
     field: &str,
     value: &T,
     field_ttl: Ttl,
-    #[allow(unused_variables)] hot_ttl: Option<Ttl>,
+    _hot_ttl: Option<Ttl>,
 ) -> Result<(), Error> {
-    #[cfg(feature = "layered-store")]
-    {
-        store
-            .set(session_id, field, value, field_ttl, hot_ttl)
-            .await
-    }
-    #[cfg(not(feature = "layered-store"))]
-    {
-        store.set(session_id, field, value, field_ttl, None).await
-    }
+    store.set(session_id, field, value, field_ttl).await
 }
 
 pub async fn helper_set_and_rename<S: SessionStore, T: Serialize + Send + Sync>(
@@ -45,20 +36,11 @@ pub async fn helper_set_and_rename<S: SessionStore, T: Serialize + Send + Sync>(
     field: &str,
     value: &T,
     field_ttl: Ttl,
-    #[allow(unused_variables)] hot_ttl: Option<Ttl>,
+    _hot_ttl: Option<Ttl>,
 ) -> Result<(), Error> {
-    #[cfg(feature = "layered-store")]
-    {
-        store
-            .set_and_rename(old_id, new_id, field, value, field_ttl, hot_ttl)
-            .await
-    }
-    #[cfg(not(feature = "layered-store"))]
-    {
-        store
-            .set_and_rename(old_id, new_id, field, value, field_ttl, None)
-            .await
-    }
+    store
+        .set_and_rename(old_id, new_id, field, value, field_ttl)
+        .await
 }
 
 pub async fn run_basic_crud<S: SessionStore>(store: &S) {
@@ -404,20 +386,20 @@ pub async fn run_rename_collision<S: SessionStore>(store: &S) {
     .unwrap();
 
     assert!(!store.rename_session_id(&id_a, &id_b).await.unwrap());
-    // assert!(
-    //     helper_set_and_rename(
-    //         store,
-    //         &id_a,
-    //         &id_b,
-    //         "h",
-    //         &create_test_data(),
-    //         Ttl::new(60).unwrap(),
-    //         None
-    //     )
-    //     .await
-    //     .is_err(),
-    //     "set_and_rename onto an existing session must error"
-    // );
+    assert!(
+        helper_set_and_rename(
+            store,
+            &id_a,
+            &id_b,
+            "h",
+            &create_test_data(),
+            Ttl::new(60).unwrap(),
+            None
+        )
+        .await
+        .is_err(),
+        "set_and_rename onto an existing session must error"
+    );
 
     // Neither session was clobbered or merged.
     assert!(store.get::<TestData>(&id_a, "f").await.unwrap().is_some());
@@ -761,6 +743,95 @@ pub async fn run_session_outlives_its_first_write<S: SessionStore>(store: &S) {
             .unwrap()
             .is_none(),
         "the short-lived field itself must still lapse on time"
+    );
+}
+
+/// The mirror of [`run_session_outlives_its_first_write`]: a later write with a
+/// shorter horizon must not drag the session's down with it. A store that sizes
+/// where-the-session-lives by each write in turn strands every longer-lived field
+/// the moment a brief one (an idempotency record, a one-time code) is written.
+pub async fn run_session_outlives_a_shorter_later_write<S: SessionStore>(store: &S) {
+    let id = Id::default();
+    let cookie = id.to_string();
+    let short = Ttl::new(1).unwrap();
+    let long = Ttl::new(60).unwrap();
+
+    helper_set(store, &id, "keep", &42i64, long, Some(long))
+        .await
+        .unwrap();
+
+    // The next request writes something brief through the id it parsed.
+    let later: Id = cookie.parse().unwrap();
+    helper_set(store, &later, "brief", &1i64, short, Some(short))
+        .await
+        .unwrap();
+
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+
+    let next_request: Id = cookie.parse().unwrap();
+    assert_eq!(
+        store.get::<i64>(&next_request, "keep").await.unwrap(),
+        Some(42),
+        "a shorter later write must not cut the session short"
+    );
+    assert!(
+        store
+            .get::<i64>(&next_request, "brief")
+            .await
+            .unwrap()
+            .is_none(),
+        "the brief field itself must still lapse on time"
+    );
+}
+
+/// The same for `expire_field`: shortening one field leaves the rest reachable.
+pub async fn run_session_outlives_a_shortened_field<S: SessionStore>(store: &S) {
+    let id = Id::default();
+    let cookie = id.to_string();
+    let long = Ttl::new(60).unwrap();
+
+    helper_set(store, &id, "keep", &42i64, long, Some(long))
+        .await
+        .unwrap();
+    helper_set(store, &id, "brief", &1i64, long, Some(long))
+        .await
+        .unwrap();
+
+    let later: Id = cookie.parse().unwrap();
+    assert!(
+        store
+            .expire_field(&later, "brief", Ttl::new(1).unwrap())
+            .await
+            .unwrap()
+    );
+
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+
+    let next_request: Id = cookie.parse().unwrap();
+    assert_eq!(
+        store.get::<i64>(&next_request, "keep").await.unwrap(),
+        Some(42),
+        "shortening one field must not cut the session short"
+    );
+    assert!(
+        store
+            .get::<i64>(&next_request, "brief")
+            .await
+            .unwrap()
+            .is_none(),
+        "the shortened field itself must lapse on its new horizon"
+    );
+
+    let all = store
+        .get_all(&next_request)
+        .await
+        .unwrap()
+        .expect("the session must still enumerate");
+    assert_eq!(all.len(), 1, "only the field that is still live");
+    assert_eq!(all.get::<i64>("keep").unwrap(), Some(42));
+    assert!(
+        !store.remove(&next_request, "brief").await.unwrap(),
+        "removing the lapsed field must report false"
     );
 }
 
@@ -1225,6 +1296,14 @@ macro_rules! define_session_store_timing_tests {
         async fn test_store_session_outlives_its_first_write() {
             common::run_session_outlives_its_first_write(&*$setup().await).await;
         }
+        #[tokio::test]
+        async fn test_store_session_outlives_a_shorter_later_write() {
+            common::run_session_outlives_a_shorter_later_write(&*$setup().await).await;
+        }
+        #[tokio::test]
+        async fn test_store_session_outlives_a_shortened_field() {
+            common::run_session_outlives_a_shortened_field(&*$setup().await).await;
+        }
     };
 }
 
@@ -1253,45 +1332,6 @@ macro_rules! define_layered_cold_store_tests {
         #[tokio::test]
         async fn test_cold_store_zero_ttl() {
             common::run_layered_cold_zero_ttl(&*$setup().await).await;
-        }
-    };
-}
-
-/// `Session` wrapper conformance. `$setup_session` is an async fn returning
-/// `(impl Deref<Target = S>, Session<S>)` — the store handle and a freshly
-/// constructed session over it.
-#[macro_export]
-macro_rules! define_session_tests {
-    ($setup_session:ident) => {
-        #[tokio::test]
-        async fn test_session_operations() {
-            let (_store, session) = $setup_session().await;
-            common::run_session_operations(session).await;
-        }
-        #[tokio::test]
-        async fn test_session_set_validation() {
-            let (_store, session) = $setup_session().await;
-            common::run_session_set_validation(session).await;
-        }
-        #[tokio::test]
-        async fn test_session_uninitialized() {
-            let (_store, session) = $setup_session().await;
-            common::run_session_uninitialized(session).await;
-        }
-        #[tokio::test]
-        async fn test_session_expire_field() {
-            let (_store, session) = $setup_session().await;
-            common::run_session_expire_field(session).await;
-        }
-        #[tokio::test]
-        async fn test_session_regenerate() {
-            let (store, session) = $setup_session().await;
-            common::run_session_regenerate(&*store, session).await;
-        }
-        #[tokio::test]
-        async fn test_session_prepare_regenerate() {
-            let (store, session) = $setup_session().await;
-            common::run_session_prepare_regenerate(&*store, session).await;
         }
     };
 }

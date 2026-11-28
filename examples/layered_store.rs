@@ -37,7 +37,7 @@ fn routes() -> Router<()> {
                 };
                 // This will be written to both Redis and Postgres.
                 session
-                    .set("user_1", &user, Ttl::new(60).unwrap(), None)
+                    .set("user_1", &user, Ttl::new(60).unwrap())
                     .await
                     .unwrap();
             }),
@@ -50,15 +50,14 @@ fn routes() -> Router<()> {
                     id: 2,
                     name: "Capped Hot TTL User".into(),
                 };
-                let long_term_expiry = 60 * 10; // 10 minutes in Postgres
-                let short_term_hot_cache_expiry = 60; // 1 minute in Redis
+                let long_term_expiry = Ttl::new(60 * 10).unwrap(); // 10 minutes in Postgres
+                let short_term_hot_cache_expiry = Ttl::new(60).unwrap(); // 1 minute in Redis
 
                 session
                     .set(
                         "user_2",
                         &user,
-                        Ttl::new(long_term_expiry).unwrap(),
-                        Some(Ttl::new(short_term_hot_cache_expiry).unwrap()),
+                        long_term_expiry.with_hot_ttl(short_term_hot_cache_expiry),
                     )
                     .await
                     .unwrap();
@@ -74,12 +73,22 @@ fn routes() -> Router<()> {
                 };
                 // This will be written to Postgres, but NOT to Redis.
                 session
-                    .set(
-                        "user_3",
-                        &user,
-                        Ttl::new(60).unwrap(),
-                        Some(Ttl::new(0).unwrap()),
-                    )
+                    .set("user_3", &user, Ttl::new(60).unwrap().cold_only())
+                    .await
+                    .unwrap();
+            }),
+        )
+        // write only to the hot store.
+        .route(
+            "/set_hot_only",
+            get(|session: LayeredSession| async move {
+                let user = User {
+                    id: 4,
+                    name: "Hot Only User".into(),
+                };
+                // This will be written to Redis, without touching Postgres.
+                session
+                    .set("user_hot", &user, Ttl::new(60).unwrap().hot_only())
                     .await
                     .unwrap();
             }),
@@ -95,7 +104,7 @@ fn routes() -> Router<()> {
                 session.prepare_regenerate();
                 // This will be written to both Redis and Postgres.
                 session
-                    .set("user_4", &user, Ttl::new(60).unwrap(), None)
+                    .set("user_4", &user, Ttl::new(60).unwrap())
                     .await
                     .unwrap();
             }),
