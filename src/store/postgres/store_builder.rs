@@ -1,6 +1,6 @@
 use crate::store::postgres::{CleanupGuard, PostgresStore, Queries};
 use crate::store::{Error, validate_identifier};
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -74,13 +74,15 @@ impl PostgresStoreBuilder {
 
         if self.create_table {
             if let Some(schema) = &self.schema_name {
-                sqlx::query(&format!("create schema if not exists \"{schema}\""))
-                    .execute(&self.pool)
-                    .await?;
+                sqlx::query(AssertSqlSafe(format!(
+                    "create schema if not exists \"{schema}\""
+                )))
+                .execute(&self.pool)
+                .await?;
             }
 
             // Primary key (session_id, field) already indexes lookups by session_id.
-            sqlx::raw_sql(&format!(
+            sqlx::raw_sql(AssertSqlSafe(format!(
                 r#"
                 create table if not exists {table_name} (
                     session_id text not null,
@@ -93,7 +95,7 @@ impl PostgresStoreBuilder {
 
                 create index if not exists idx_sessions_expires_at on {table_name}(expires_at);
                 "#
-            ))
+            )))
             .execute(&self.pool)
             .await?;
         }
@@ -109,7 +111,7 @@ impl PostgresStoreBuilder {
 
             loop {
                 ticker.tick().await;
-                let _ = sqlx::query(&cleanup_query).execute(&pool).await;
+                let _ = sqlx::query(cleanup_query.clone()).execute(&pool).await;
             }
         });
 

@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.14.0] - 2026-11-28
 
 ### Added
 
@@ -38,15 +38,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `LayeredHotStore` and `LayeredColdStore` now operate on pre-serialized
   `&[u8]` slices via `set_raw` / `set_and_rename_raw` and `set_raw_with_meta` /
   `set_and_rename_raw_with_meta`.
+- Upgraded `sqlx` to `0.9` (affects `PostgresStoreBuilder::new(PgPool)` callers)
+  and updated `PostgresStore` to use `sqlx::SqlStr` / `AssertSqlSafe` for its
+  validated pre-built queries.
 
 ### Changed
 
 - `SessionLayer::new(store)` now defaults to `CookieOptions::default()` instead
   of rejecting every request with `500 Missing cookie options` when
   `with_cookie_options` is not called.
-- Trimmed dependencies in `Cargo.toml`: `tokio` is now optional with minimal
-  per-feature flags (`macros`, `rt`, `time`) instead of `full`, `futures` is
-  replaced by `futures-util`, and unused `parking_lot/serde` is dropped.
+- Updated dependencies (`sqlx` `0.9.1`, `scylla` `1.10.0`, `parking_lot` `0.13.0`,
+  `tokio` `1.54.1`, `rand` `0.10.4`, `pin-project-lite` `0.2.18`, `serde_json`
+  `1.0.154`) and trimmed `Cargo.toml` features: `tokio` is now optional with
+  minimal per-feature flags (`macros`, `rt`, `time`) instead of `full`,
+  `futures` is replaced by `futures-util`, and unused `parking_lot/serde` is
+  dropped.
 - `ScyllaStoreBuilder::build` validates datacenter names in
   `NetworkTopologyStrategy` before interpolating them into CQL.
 - Standardized `tracing` span names (`session.get`, `session.set`, etc.) and

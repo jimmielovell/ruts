@@ -6,9 +6,13 @@ use crate::Id;
 use crate::store::clamp_hot_ttl;
 use crate::store::{Error, SessionMap, SessionStore, Ttl, deserialize_value, serialize_value};
 use serde::{Serialize, de::DeserializeOwned};
-use sqlx::{Executor, PgPool, Postgres, Transaction};
+use sqlx::{AssertSqlSafe, Executor, PgPool, Postgres, SqlSafeStr, SqlStr, Transaction};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+fn safe_sql(sql: String) -> SqlStr {
+    AssertSqlSafe(Arc::<str>::from(sql)).into_sql_str()
+}
 
 #[derive(Debug)]
 pub(super) struct CleanupGuard(pub(super) tokio::task::JoinHandle<()>);
@@ -21,62 +25,73 @@ impl Drop for CleanupGuard {
 
 #[derive(Debug)]
 pub(super) struct Queries {
-    select_field: String,
-    select_all: String,
+    select_field: SqlStr,
+    select_all: SqlStr,
     #[cfg(feature = "layered-store")]
-    select_all_with_meta: String,
-    upsert: String,
-    exists_live: String,
-    delete_expired_for_session: String,
-    rename_live: String,
-    remove_field: String,
-    delete_session: String,
-    expire_field: String,
-    pub(super) cleanup_expired: String,
+    select_all_with_meta: SqlStr,
+    upsert: SqlStr,
+    exists_live: SqlStr,
+    delete_expired_for_session: SqlStr,
+    rename_live: SqlStr,
+    remove_field: SqlStr,
+    delete_session: SqlStr,
+    expire_field: SqlStr,
+    pub(super) cleanup_expired: SqlStr,
 }
 
 impl Queries {
+    /// Builds all SQL statements for `table`.
+    ///
+    /// Callers must pass an identifier already validated by `validate_identifier`.
     pub(super) fn new(table: &str) -> Self {
         Self {
-            select_field: format!(
+            select_field: safe_sql(format!(
                 "select value from {table} where session_id = $1 and field = $2 and expires_at > now()"
-            ),
-            select_all: format!(
+            )),
+            select_all: safe_sql(format!(
                 "select field, value from {table} where session_id = $1 and expires_at > now()"
-            ),
+            )),
             #[cfg(feature = "layered-store")]
-            select_all_with_meta: format!(
-                "select field, value, hot_cache_ttl, extract(epoch from (expires_at - now()))::bigint as ttl \
-                 from {table} where session_id = $1 and expires_at > now()"
-            ),
-            upsert: format!(
-                "insert into {table} (session_id, field, value, hot_cache_ttl, expires_at) \
-                 values ($1, $2, $3, $4, now() + make_interval(secs => $5::double precision)) \
-                 on conflict (session_id, field) do update set \
-                     value = excluded.value, \
-                     expires_at = excluded.expires_at, \
-                     hot_cache_ttl = excluded.hot_cache_ttl"
-            ),
-            exists_live: format!(
+            select_all_with_meta: safe_sql(format!(
+                r#"
+                select field, value, hot_cache_ttl, extract(epoch from (expires_at - now()))::bigint as ttl
+                from {table}
+                where session_id = $1 and expires_at > now()
+                "#
+            )),
+            upsert: safe_sql(format!(
+                r#"
+                insert into {table} (session_id, field, value, hot_cache_ttl, expires_at)
+                values ($1, $2, $3, $4, now() + make_interval(secs => $5::double precision))
+                on conflict (session_id, field) do update set
+                    value = excluded.value,
+                    expires_at = excluded.expires_at,
+                    hot_cache_ttl = excluded.hot_cache_ttl
+                "#
+            )),
+            exists_live: safe_sql(format!(
                 "select exists(select 1 from {table} where session_id = $1 and expires_at > now())"
-            ),
-            delete_expired_for_session: format!(
+            )),
+            delete_expired_for_session: safe_sql(format!(
                 "delete from {table} where session_id = $1 and expires_at <= now()"
-            ),
-            rename_live: format!(
+            )),
+            rename_live: safe_sql(format!(
                 "update {table} set session_id = $1 where session_id = $2 and expires_at > now()"
-            ),
-            remove_field: format!(
+            )),
+            remove_field: safe_sql(format!(
                 "delete from {table} where session_id = $1 and field = $2 returning expires_at > now() as was_live"
-            ),
-            delete_session: format!(
+            )),
+            delete_session: safe_sql(format!(
                 "delete from {table} where session_id = $1 returning expires_at > now() as was_live"
-            ),
-            expire_field: format!(
-                "update {table} set expires_at = now() + make_interval(secs => $3::double precision) \
-                 where session_id = $1 and field = $2 and expires_at > now()"
-            ),
-            cleanup_expired: format!("delete from {table} where expires_at < now()"),
+            )),
+            expire_field: safe_sql(format!(
+                r#"
+                update {table}
+                set expires_at = now() + make_interval(secs => $3::double precision)
+                where session_id = $1 and field = $2 and expires_at > now()
+                "#
+            )),
+            cleanup_expired: safe_sql(format!("delete from {table} where expires_at < now()")),
         }
     }
 }
@@ -94,7 +109,7 @@ impl PostgresStore {
     where
         E: Executor<'e, Database = Postgres>,
     {
-        let exists: bool = sqlx::query_scalar(&self.queries.exists_live)
+        let exists: bool = sqlx::query_scalar(self.queries.exists_live.clone())
             .bind(session_id.as_str())
             .fetch_one(executor)
             .await?;
@@ -116,12 +131,12 @@ impl PostgresStore {
         }
 
         // Clear any unswept expired rows under new_session_id to avoid PK conflicts.
-        sqlx::query(&self.queries.delete_expired_for_session)
+        sqlx::query(self.queries.delete_expired_for_session.clone())
             .bind(new_session_id.as_str())
             .execute(&mut **tx)
             .await?;
 
-        let result = sqlx::query(&self.queries.rename_live)
+        let result = sqlx::query(self.queries.rename_live.clone())
             .bind(new_session_id.as_str())
             .bind(old_session_id.as_str())
             .execute(&mut **tx)
@@ -139,7 +154,7 @@ impl PostgresStore {
     where
         E: Executor<'e, Database = Postgres>,
     {
-        let row: Option<(bool,)> = sqlx::query_as(&self.queries.remove_field)
+        let row: Option<(bool,)> = sqlx::query_as(self.queries.remove_field.clone())
             .bind(session_id.as_str())
             .bind(field)
             .fetch_optional(executor)
@@ -162,7 +177,7 @@ impl PostgresStore {
     {
         let hot_cache_ttl = hot_cache_ttl.map(|h| h.min(field_ttl));
 
-        sqlx::query(&self.queries.upsert)
+        sqlx::query(self.queries.upsert.clone())
             .bind(session_id.as_str())
             .bind(field)
             .bind(value)
@@ -210,12 +225,12 @@ impl PostgresStore {
                 )));
             }
 
-            sqlx::query(&self.queries.delete_expired_for_session)
+            sqlx::query(self.queries.delete_expired_for_session.clone())
                 .bind(session_id.as_str())
                 .execute(&mut *tx)
                 .await?;
 
-            sqlx::query(&self.queries.rename_live)
+            sqlx::query(self.queries.rename_live.clone())
                 .bind(session_id.as_str())
                 .bind(old_session_id.as_str())
                 .execute(&mut *tx)
@@ -242,7 +257,7 @@ impl SessionStore for PostgresStore {
     where
         T: Send + Sync + DeserializeOwned,
     {
-        let result: Option<(Vec<u8>,)> = sqlx::query_as(&self.queries.select_field)
+        let result: Option<(Vec<u8>,)> = sqlx::query_as(self.queries.select_field.clone())
             .bind(session_id.as_str())
             .bind(field)
             .fetch_optional(&self.pool)
@@ -255,7 +270,7 @@ impl SessionStore for PostgresStore {
     }
 
     async fn get_all(&self, session_id: &Id) -> Result<Option<SessionMap>, Error> {
-        let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(&self.queries.select_all)
+        let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(self.queries.select_all.clone())
             .bind(session_id.as_str())
             .fetch_all(&self.pool)
             .await?;
@@ -343,7 +358,7 @@ impl SessionStore for PostgresStore {
     }
 
     async fn delete(&self, session_id: &Id) -> Result<bool, Error> {
-        let rows: Vec<(bool,)> = sqlx::query_as(&self.queries.delete_session)
+        let rows: Vec<(bool,)> = sqlx::query_as(self.queries.delete_session.clone())
             .bind(session_id.as_str())
             .fetch_all(&self.pool)
             .await?;
@@ -356,7 +371,7 @@ impl SessionStore for PostgresStore {
             return self.remove(session_id, field).await;
         }
 
-        let result = sqlx::query(&self.queries.expire_field)
+        let result = sqlx::query(self.queries.expire_field.clone())
             .bind(session_id.as_str())
             .bind(field)
             .bind(f64::from(ttl))
@@ -374,7 +389,7 @@ impl crate::store::LayeredColdStore for PostgresStore {
         session_id: &Id,
     ) -> Result<Option<(SessionMap, HashMap<String, Ttl>)>, Error> {
         let rows: Vec<(String, Vec<u8>, Option<i64>, i64)> =
-            sqlx::query_as(&self.queries.select_all_with_meta)
+            sqlx::query_as(self.queries.select_all_with_meta.clone())
                 .bind(session_id.as_str())
                 .fetch_all(&self.pool)
                 .await?;
